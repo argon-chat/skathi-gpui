@@ -1748,6 +1748,20 @@ impl VnEffectPointer {
             cx.notify(view);
         }
     }
+
+    fn times(&self) -> (f32, f32, f32) {
+        (self.moved, self.entered, self.left)
+    }
+
+    fn restore(&mut self, times: (f32, f32, f32), cx: &mut App) {
+        if times == self.times() {
+            return;
+        }
+        (self.moved, self.entered, self.left) = times;
+        for view in self.views.drain() {
+            cx.notify(view);
+        }
+    }
 }
 
 /// Holds the state for a specific window.
@@ -9790,10 +9804,13 @@ impl Window {
         let inside = self.pointer_inside;
         let position = self.mouse_position;
         let hit_test = mem::take(&mut self.mouse_hit_test);
+        let effect_times = self.vn_effect_pointer.times();
         let result = self.dispatch_event(event, cx);
         self.pointer_inside = inside;
         self.mouse_position = position;
         self.mouse_hit_test = hit_test;
+        // Effects saw no enter or move either.
+        self.vn_effect_pointer.restore(effect_times, cx);
         result
     }
 
