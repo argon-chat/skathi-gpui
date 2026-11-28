@@ -38,9 +38,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowControls, WindowDecorations,
-    WindowKind, WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, TextInputConfiguration, Tiling,
+    TouchEvent, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowControls, WindowDecorations, WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -146,6 +146,14 @@ pub struct WaylandWindowState {
     client_inset: Option<Pixels>,
     client_corner_radii: Corners<Pixels>,
     accesskit_adapter: Option<accesskit_unix::Adapter>,
+    text_input_configuration: TextInputConfiguration,
+    /// The focused field's configuration changed since text input was last enabled.
+    text_input_reconfigured: bool,
+    /// A show (`true`) or hide of the on-screen keyboard, sent after the frame that asked.
+    soft_keyboard: Option<bool>,
+    /// Touch ends the window could not take (blocked by a modal, or inside its own dispatch),
+    /// replayed as cancels before the next touch it takes.
+    undelivered_touches: Vec<TouchEvent>,
 }
 
 pub enum WaylandSurfaceState {
@@ -661,6 +669,10 @@ impl WaylandWindowState {
             client_inset: None,
             client_corner_radii: Corners::default(),
             accesskit_adapter: None,
+            text_input_configuration: TextInputConfiguration::default(),
+            text_input_reconfigured: false,
+            soft_keyboard: None,
+            undelivered_touches: Vec::new(),
         })
     }
 
@@ -1088,6 +1100,8 @@ impl WaylandWindowStatePtr {
 
     fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
+        let reconfigured = std::mem::take(&mut state.text_input_reconfigured);
+        let soft_keyboard = state.soft_keyboard.take();
         if !state.active {
             return;
         }
@@ -1101,14 +1115,19 @@ impl WaylandWindowStatePtr {
             drop(state);
             false
         };
-        if Some(ime_enabled) == client.ime_enabled() {
-            return;
+        let mut enabled_now = false;
+        if Some(ime_enabled) != client.ime_enabled() {
+            if ime_enabled {
+                client.enable_ime();
+                enabled_now = true;
+            } else {
+                client.disable_ime();
+            }
+        } else if ime_enabled && reconfigured {
+            enabled_now = client.reenable_ime();
         }
-
-        if ime_enabled {
-            client.enable_ime();
-        } else {
-            client.disable_ime();
+        if ime_enabled && let Some(show) = soft_keyboard {
+            client.input_panel(show, enabled_now);
         }
     }
 
@@ -1694,6 +1713,22 @@ impl WaylandWindowStatePtr {
         }
     }
 
+    pub fn handle_touch(&self, event: TouchEvent) {
+        let deliverable = !self.is_blocked() && self.callbacks.borrow().input.is_some();
+        let events = super::client::touch::outbox(
+            &mut self.state.borrow_mut().undelivered_touches,
+            event,
+            deliverable,
+        );
+        for event in events {
+            self.handle_input(PlatformInput::Touch(event));
+        }
+    }
+
+    pub fn text_input_configuration(&self) -> TextInputConfiguration {
+        self.state.borrow().text_input_configuration.clone()
+    }
+
     pub fn set_focused(&self, focus: bool) {
         self.state.borrow_mut().active = focus;
         let callback = self.callbacks.borrow_mut().active_status_change.take();
@@ -2277,7 +2312,10 @@ impl PlatformWindow for WaylandWindow {
 
     fn start_window_move(&self) {
         let state = self.borrow();
-        let serial = state.client.get_serial(SerialKind::MousePress);
+        if state.surface_state.toplevel().is_none() {
+            return;
+        }
+        let serial = state.client.grab_serial(&state.surface);
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel._move(&state.globals.seat, serial.as_raw());
         }
@@ -2316,10 +2354,26 @@ impl PlatformWindow for WaylandWindow {
         if let Some(toplevel) = state.surface_state.toplevel() {
             toplevel.resize(
                 &state.globals.seat,
-                state.client.get_serial(SerialKind::MousePress).as_raw(),
+                state.client.grab_serial(&state.surface).as_raw(),
                 edge.to_xdg(),
             )
         }
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        let mut state = self.borrow_mut();
+        if state.text_input_configuration != configuration {
+            state.text_input_configuration = configuration;
+            state.text_input_reconfigured = true;
+        }
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.borrow_mut().soft_keyboard = Some(true);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.borrow_mut().soft_keyboard = Some(false);
     }
 
     fn set_exclusive_zone(&self, zone: Pixels) {

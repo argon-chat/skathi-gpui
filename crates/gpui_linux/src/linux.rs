@@ -56,3 +56,12 @@ pub fn current_platform(headless: bool) -> Rc<dyn gpui::Platform> {
 pub fn linux_platform(allowed_modes: WindowingModes) -> Rc<dyn gpui::Platform> {
     Rc::new(LinuxPlatform::new(allowed_modes))
 }
+
+/// How many touch contacts the display server's seat can report: 0 without a touch screen, and
+/// always 0 on X11, whose touch input is not delivered.
+pub fn max_touch_points() -> u32 {
+    #[cfg(feature = "wayland")]
+    return wayland::touch::max_touch_points();
+    #[cfg(not(feature = "wayland"))]
+    0
+}

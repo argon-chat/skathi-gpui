@@ -110,6 +110,7 @@ use gpui::{
     ScrollEvent, ScrollSource, SharedString, Size, TouchPhase, WindowButtonLayout, WindowKind,
     WindowParams, point, px, size,
 };
+use gpui::{Autocapitalize, TextInputConfiguration, TextInputMode};
 use gpui_wgpu::{CompositorGpuHint, GpuContext};
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
@@ -195,6 +196,52 @@ fn set_ime_cursor_rectangle_after_done(
     }
 }
 
+/// The text-input-v3 content type for a field: its `inputmode` picks the purpose over its type's,
+/// as on the other platforms. `inputmode="none"` says the page brings its own on-screen input.
+fn content_type(
+    configuration: &TextInputConfiguration,
+    version: u32,
+) -> (ContentHint, ContentPurpose) {
+    use TextInputMode as Mode;
+    let password =
+        configuration.input_type == Mode::Password || configuration.input_mode == Mode::Password;
+    let kind = match configuration.input_mode {
+        Mode::Text | Mode::None => configuration.input_type,
+        mode => mode,
+    };
+    let purpose = match kind {
+        Mode::Text | Mode::None | Mode::Search => ContentPurpose::Normal,
+        Mode::Decimal => ContentPurpose::Number,
+        Mode::Numeric if password => ContentPurpose::Pin,
+        Mode::Numeric => ContentPurpose::Digits,
+        Mode::Tel => ContentPurpose::Phone,
+        Mode::Email => ContentPurpose::Email,
+        Mode::Url => ContentPurpose::Url,
+        Mode::Password => ContentPurpose::Password,
+    };
+    let mut hint = ContentHint::empty();
+    if password {
+        hint |= ContentHint::HiddenText | ContentHint::SensitiveData;
+    } else {
+        if configuration.suggestions {
+            hint |= ContentHint::Completion | ContentHint::Spellcheck;
+        }
+        if configuration.autocorrect {
+            hint |= ContentHint::Spellcheck;
+        }
+        hint |= match configuration.autocapitalize {
+            Autocapitalize::None => ContentHint::empty(),
+            Autocapitalize::Sentences => ContentHint::AutoCapitalization,
+            Autocapitalize::Words => ContentHint::Titlecase,
+            Autocapitalize::Characters => ContentHint::Uppercase,
+        };
+    }
+    if version >= 2 && configuration.input_mode == Mode::None {
+        hint |= ContentHint::OnScreenInputProvided;
+    }
+    (hint, purpose)
+}
+
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
 /// failed-present frames, so matching the output's actual refresh rate wouldn't be observable.
 const FRAME_RETRY_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -241,6 +288,8 @@ pub(crate) fn take_wayland_socket_from_environment() -> Option<UnixStream> {
 
 #[path = "tablet.rs"]
 mod tablet;
+#[path = "touch.rs"]
+pub(crate) mod touch;
 
 #[derive(Clone)]
 pub struct Globals {
@@ -316,7 +365,7 @@ impl Globals {
             layer_shell: globals.bind(&qh, 1..=5, ()).ok(),
             kde_blur_manager: globals.bind(&qh, 1..=1, ()).ok(),
             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
-            text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
+            text_input_manager: globals.bind(&qh, 1..=2, ()).ok(),
             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
             tablet_manager: globals.bind(&qh, 1..=1, ()).ok(),
             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
@@ -374,6 +423,8 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     active_pinch: Option<(ObjectId, crate::linux::pinch::PinchMotion)>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+    wl_touch: Option<wayland_client::protocol::wl_touch::WlTouch>,
+    touches: touch::Touches<ObjectId>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     _tablet_seat:
         Option<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2>,
@@ -888,8 +939,14 @@ impl WaylandClientStatePtr {
         };
 
         text_input.enable();
-        text_input.set_content_type(ContentHint::None, ContentPurpose::Normal);
         let mut cursor_rectangle = None;
+        let configuration = state
+            .keyboard_focused_window
+            .as_ref()
+            .map(|window| window.text_input_configuration())
+            .unwrap_or_default();
+        let (hint, purpose) = content_type(&configuration, text_input.version());
+        text_input.set_content_type(hint, purpose);
         if let Some(window) = state.keyboard_focused_window.clone() {
             drop(state);
             if let Some(area) = window.get_ime_area() {
@@ -902,6 +959,39 @@ impl WaylandClientStatePtr {
         text_input.commit();
         state.last_ime_cursor_rectangle = cursor_rectangle;
         state.text_input = Some(text_input);
+    }
+
+    /// Enables text input again for a focused field of another kind, so the input method takes its
+    /// content type, which text-input-v3 applies only with an enable. Not while composing, which
+    /// an enable would reset. Returns whether it did.
+    pub fn reenable_ime(&self) -> bool {
+        if self.get_client().borrow().composing {
+            return false;
+        }
+        self.enable_ime();
+        true
+    }
+
+    /// Asks for the on-screen keyboard (`show`) or puts it away. text-input-v3 before version 2
+    /// has no request for it: a compositor raises its keyboard when text input is enabled, so a
+    /// show enables it again (unless that just happened) and a hide does nothing.
+    pub fn input_panel(&self, show: bool, enabled_now: bool) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let Some(text_input) = state.text_input.clone() else {
+            return;
+        };
+        if text_input.version() >= 2 {
+            if show {
+                text_input.show_input_panel();
+            } else {
+                text_input.hide_input_panel();
+            }
+            text_input.commit();
+        } else if show && !enabled_now && !state.composing {
+            drop(state);
+            self.enable_ime();
+        }
     }
 
     pub fn disable_ime(&self) {
@@ -1071,6 +1161,12 @@ impl Drop for WaylandConnection {
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
         }
+        if let Some(wl_touch) = state.wl_touch.take()
+            && wl_touch.version() >= 3
+        {
+            wl_touch.release();
+        }
+        touch::set_seat_touch(false);
         if let Some(cursor_shape_device) = &state.cursor_shape_device {
             cursor_shape_device.destroy();
         }
@@ -1240,6 +1336,8 @@ impl WaylandConnection {
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
+            wl_touch: None,
+            touches: touch::Touches::default(),
             pinch_gesture: None,
             active_pinch: None,
             cursor_shape_device: None,
@@ -1507,7 +1605,8 @@ impl WaylandConnection {
                         .serial_tracker
                         .get(SerialKind::MousePress)
                         .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw());
+                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw())
+                        .max(state.serial_tracker.get(SerialKind::TouchDown).as_raw());
                     (serial != 0).then(|| (serial, state.wl_seat.clone()))
                 });
                 (Some(parent), popup_grab.flatten())
@@ -2201,6 +2300,16 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 }
 
                 state.wl_pointer = Some(pointer);
+            }
+            let cancels = touch::set_capability(
+                &mut state,
+                seat,
+                qh,
+                capabilities.contains(wl_seat::Capability::Touch),
+            );
+            drop(state);
+            for (window, event) in cancels {
+                window.handle_touch(event);
             }
         }
     }
@@ -3521,6 +3630,51 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn a_fields_inputmode_and_type_pick_the_content_type() {
+        let field = |input_type, input_mode| TextInputConfiguration {
+            input_type,
+            input_mode,
+            suggestions: true,
+            autocorrect: false,
+            autocapitalize: Autocapitalize::Sentences,
+            ..Default::default()
+        };
+        use TextInputMode::*;
+        let (hint, purpose) = content_type(&field(Email, Text), 2);
+        assert_eq!(purpose, ContentPurpose::Email);
+        assert_eq!(
+            hint,
+            ContentHint::Completion | ContentHint::Spellcheck | ContentHint::AutoCapitalization
+        );
+        assert_eq!(
+            content_type(&TextInputConfiguration::default(), 2),
+            (ContentHint::empty(), ContentPurpose::Normal),
+            "a field asking for nothing gets what text input had before"
+        );
+        assert_eq!(content_type(&field(Email, Tel), 2).1, ContentPurpose::Phone);
+        assert_eq!(
+            content_type(&field(Text, Decimal), 2).1,
+            ContentPurpose::Number
+        );
+
+        let (hint, purpose) = content_type(&field(Password, Numeric), 2);
+        assert_eq!(purpose, ContentPurpose::Pin);
+        assert_eq!(hint, ContentHint::HiddenText | ContentHint::SensitiveData);
+
+        let own_keyboard = field(Text, None);
+        assert!(
+            content_type(&own_keyboard, 2)
+                .0
+                .contains(ContentHint::OnScreenInputProvided)
+        );
+        assert!(
+            !content_type(&own_keyboard, 1)
+                .0
+                .contains(ContentHint::OnScreenInputProvided)
+        );
     }
 
     #[derive(Clone)]
