@@ -879,7 +879,7 @@ impl HitboxId {
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window.captured_hitbox == Some(self) && !window.vn_cancelling_press {
             return true;
         }
         if window.last_input_was_keyboard() {
@@ -894,7 +894,7 @@ impl HitboxId {
     /// See [`HitboxId::is_hovered`] for more details.
     pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
+        if window.captured_hitbox == Some(self) && !window.vn_cancelling_press {
             return true;
         }
         self.hit_test(window)
@@ -1837,6 +1837,10 @@ pub struct Window {
     vn_pen: Option<crate::PenInput>,
     /// vue-native fork: see [`Window::set_vn_touch_handler`].
     vn_touch_handler: Option<VnTouchHandler>,
+    /// vue-native fork: see [`Window::vn_touch_mouse`].
+    vn_touch_mouse: bool,
+    /// vue-native fork: see [`Window::vn_cancel_press`].
+    vn_cancelling_press: bool,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     /// vue-native fork: the `clip-path` shapes in force that are no rounded
     /// rectangle, innermost first ([`Window::vn_with_clip_shape`]). A hitbox
@@ -3191,6 +3195,8 @@ impl Window {
             vn_mouse_movement: Point::default(),
             vn_pen: None,
             vn_touch_handler: None,
+            vn_touch_mouse: false,
+            vn_cancelling_press: false,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input: None,
@@ -9731,6 +9737,66 @@ impl Window {
         self.vn_touch_handler.is_some()
     }
 
+    /// vue-native fork: the embedder says whether the mouse events it dispatches now stand for a
+    /// finger. Widgets read [`Window::vn_touch_mouse`]: a finger dragging pans, it does not
+    /// select text.
+    pub fn set_vn_touch_mouse(&mut self, touch: bool) {
+        self.vn_touch_mouse = touch;
+    }
+
+    /// vue-native fork: the mouse event being dispatched stands for a finger.
+    pub fn vn_touch_mouse(&self) -> bool {
+        self.vn_touch_mouse
+    }
+
+    /// vue-native fork: ends the left button's press without releasing it on anything: a
+    /// `MouseUp` at `position` that hits no hitbox, so no element clicks, picks or drops, while
+    /// the listeners that track a press (a drag, a capture) see it end. Listeners that act on any
+    /// release regardless of what is hovered read [`Window::vn_press_cancelled`].
+    pub fn vn_cancel_press(
+        &mut self,
+        position: Point<Pixels>,
+        click_count: usize,
+        cx: &mut App,
+    ) -> DispatchEventResult {
+        self.vn_cancelling_press = true;
+        let modifiers = self.modifiers;
+        let result = self.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers,
+                click_count,
+            }),
+            cx,
+        );
+        self.vn_cancelling_press = false;
+        result
+    }
+
+    /// vue-native fork: the `MouseUp` being dispatched is [`Window::vn_cancel_press`]'s.
+    pub fn vn_press_cancelled(&self) -> bool {
+        self.vn_cancelling_press
+    }
+
+    /// vue-native fork: dispatches an event the embedder synthesized from touch (a pinch, say)
+    /// without moving the mouse: the pointer position, whether it is inside and what it hovers
+    /// are what they were before.
+    pub fn vn_dispatch_off_pointer(
+        &mut self,
+        event: PlatformInput,
+        cx: &mut App,
+    ) -> DispatchEventResult {
+        let inside = self.pointer_inside;
+        let position = self.mouse_position;
+        let hit_test = mem::take(&mut self.mouse_hit_test);
+        let result = self.dispatch_event(event, cx);
+        self.pointer_inside = inside;
+        self.mouse_position = position;
+        self.mouse_hit_test = hit_test;
+        result
+    }
+
     /// vue-native fork: the platform's touch gesture feel (slop, long-press time, fling physics),
     /// for an embedder that recognizes touch gestures itself.
     pub fn vn_gesture_tuning(&self) -> GestureTuning {
@@ -10749,6 +10815,11 @@ impl Window {
                 let position = self.mouse_position();
                 refiner(kind, position, self, cx);
             }
+        }
+        // vue-native fork: a cancelled press is released over nothing; the refiner still saw it,
+        // for its own bookkeeping.
+        if self.vn_cancelling_press {
+            self.mouse_hit_test = HitTest::default();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]

@@ -159,6 +159,40 @@ impl GestureTuning {
             distance: self.scroll_physics.fling_distance(speed, duration),
         })
     }
+
+    /// The fling along `direction` (a unit vector) that coasts exactly `distance` pixels: the
+    /// release speed this physics needs for it, with that speed's own duration.
+    pub fn fling_over(&self, direction: Point<f32>, distance: f32) -> Option<Fling> {
+        let physics = self.scroll_physics;
+        let total = |speed: f32| physics.fling_distance(speed, physics.fling_duration(speed));
+        if !distance.is_finite() || distance <= 0. {
+            return None;
+        }
+        let (mut lo, mut hi) = (0f32, MAX_FLING_VELOCITY);
+        while total(hi) < distance {
+            lo = hi;
+            hi *= 2.;
+            if !hi.is_finite() {
+                return None;
+            }
+        }
+        for _ in 0..48 {
+            let mid = (lo + hi) / 2.;
+            if total(mid) < distance {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let duration = physics.fling_duration(hi);
+        (!duration.is_zero()).then_some(Fling {
+            physics,
+            direction,
+            speed: hi,
+            duration,
+            distance,
+        })
+    }
 }
 
 /// A fling's trajectory along one direction, closed-form in elapsed time.
@@ -2051,6 +2085,43 @@ mod tests {
                 physics.fling_distance(4000., fast) > physics.fling_distance(500., slow),
                 "faster flings must travel further: {physics:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_fling_over_a_shorter_distance_starts_slower_and_ends_sooner() {
+        for scroll_physics in [ScrollPhysics::ios(), ScrollPhysics::android()] {
+            let tuning = GestureTuning {
+                scroll_physics,
+                ..Default::default()
+            };
+            let natural = tuning.fling(point(0., 3000.)).unwrap();
+            for distance in [
+                4.,
+                natural.distance / 8.,
+                natural.distance,
+                3. * natural.distance,
+            ] {
+                let f = tuning.fling_over(point(0., 1.), distance).unwrap();
+                let travelled = scroll_physics.fling_distance(f.speed, f.duration);
+                assert!(
+                    (travelled - distance).abs() < 0.5,
+                    "{scroll_physics:?}: {travelled} for {distance}"
+                );
+                assert_eq!(f.duration, scroll_physics.fling_duration(f.speed));
+                assert_eq!(f.distance_at(f.duration), distance);
+            }
+            let short = tuning
+                .fling_over(point(0., 1.), natural.distance / 8.)
+                .unwrap();
+            assert!(short.speed < natural.speed / 2., "{scroll_physics:?}");
+            assert!(short.duration < natural.duration, "{scroll_physics:?}");
+            let same = tuning.fling_over(point(0., 1.), natural.distance).unwrap();
+            assert!(
+                (same.speed - natural.speed).abs() < 1.,
+                "{scroll_physics:?}"
+            );
+            assert!(tuning.fling_over(point(0., 1.), 0.).is_none());
         }
     }
 
