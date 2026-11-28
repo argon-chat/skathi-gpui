@@ -2,9 +2,9 @@
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::Inspector;
+use crate::PathHash;
 #[cfg(feature = "profiler")]
 use crate::profiler;
-use crate::PathHash;
 use crate::subscription::SingleSubscriberSet;
 use crate::taffy::TaffyLayoutEngine;
 use crate::{
@@ -9729,6 +9729,12 @@ impl Window {
     /// vue-native fork: is a touch handler installed?
     pub fn has_vn_touch_handler(&self) -> bool {
         self.vn_touch_handler.is_some()
+    }
+
+    /// vue-native fork: the platform's touch gesture feel (slop, long-press time, fling physics),
+    /// for an embedder that recognizes touch gestures itself.
+    pub fn vn_gesture_tuning(&self) -> GestureTuning {
+        self.touch_gestures.tuning()
     }
 
     /// vue-native fork: which key event this window is dispatching — one

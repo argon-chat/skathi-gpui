@@ -138,6 +138,54 @@ impl Default for GestureTuning {
     }
 }
 
+impl GestureTuning {
+    /// The fling a touch released at `velocity` (pixels per second) starts, if it is fast enough.
+    pub fn fling(&self, velocity: Point<f32>) -> Option<Fling> {
+        let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
+        if !speed.is_finite() || speed < self.min_fling_velocity {
+            return None;
+        }
+        let direction = point(velocity.x / speed, velocity.y / speed);
+        let speed = speed.min(MAX_FLING_VELOCITY);
+        let duration = self.scroll_physics.fling_duration(speed);
+        if duration.is_zero() {
+            return None;
+        }
+        Some(Fling {
+            physics: self.scroll_physics,
+            direction,
+            speed,
+            duration,
+            distance: self.scroll_physics.fling_distance(speed, duration),
+        })
+    }
+}
+
+/// A fling's trajectory along one direction, closed-form in elapsed time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fling {
+    /// The deceleration model.
+    pub physics: ScrollPhysics,
+    /// Unit vector of the release velocity.
+    pub direction: Point<f32>,
+    /// Release speed in pixels per second.
+    pub speed: f32,
+    /// How long it coasts.
+    pub duration: Duration,
+    /// How far it travels in all, in pixels.
+    pub distance: f32,
+}
+
+impl Fling {
+    /// Distance travelled `elapsed` into the fling, in pixels along [`Self::direction`].
+    pub fn distance_at(&self, elapsed: Duration) -> f32 {
+        if elapsed >= self.duration {
+            return self.distance;
+        }
+        self.physics.fling_distance(self.speed, elapsed)
+    }
+}
+
 /// How free scrolling decelerates after a fling.
 ///
 /// This models deceleration only. Boundary behavior — bouncing, edge glow,
@@ -623,6 +671,10 @@ impl TouchGestureRecognizer {
         }
     }
 
+    pub(crate) fn tuning(&self) -> GestureTuning {
+        self.tuning
+    }
+
     pub(crate) fn handle_event(
         &mut self,
         event: &TouchEvent,
@@ -829,63 +881,39 @@ impl TouchGestureRecognizer {
                     )));
                 }
                 TouchGestureState::Panning { touch, axis } if touch.id == event.id => {
-                    // The release deliberately contributes no velocity
-                    // sample: it usually repeats the last movement's position
-                    // with a later timestamp, which would dilute the
-                    // estimate. But a release long after the last movement
-                    // means the finger had already stopped, so nothing
-                    // flings.
-                    let finger_stopped =
-                        touch
-                            .velocity_tracker
-                            .latest_sample_time()
-                            .is_none_or(|latest| {
-                                now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP
-                            });
-                    let mut velocity = if finger_stopped {
-                        Point::default()
-                    } else {
-                        touch.velocity_tracker.velocity()
-                    };
+                    let mut velocity = touch.velocity_tracker.release_velocity(now);
                     match axis {
                         Axis::Vertical => velocity.x = 0.,
                         Axis::Horizontal => velocity.y = 0.,
                     }
-                    let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
                     let mut release_delta = event.position - touch.emitted_position;
                     lock_delta_to_axis(&mut release_delta, axis);
-                    if speed >= self.tuning.min_fling_velocity {
-                        let direction = point(velocity.x / speed, velocity.y / speed);
-                        let speed = speed.min(MAX_FLING_VELOCITY);
-                        let duration = self.tuning.scroll_physics.fling_duration(speed);
-                        if !duration.is_zero() {
-                            let total_distance =
-                                self.tuning.scroll_physics.fling_distance(speed, duration);
-                            // Prediction may have left the content ahead of
-                            // the raw release position. Emitting that
-                            // correction here would visibly snap the content
-                            // backwards just as the fling launches, so fold
-                            // it into the fling instead: start the curve
-                            // already advanced by the overshoot, keeping the
-                            // total travel exact while staying monotonic.
-                            let overshoot = -(f32::from(release_delta.x) * direction.x
-                                + f32::from(release_delta.y) * direction.y);
-                            let emitted_distance = if overshoot > 0. && overshoot < total_distance {
-                                release_delta +=
-                                    point(px(direction.x * overshoot), px(direction.y * overshoot));
-                                overshoot
-                            } else {
-                                0.
-                            };
-                            self.momentum = Some(Momentum {
-                                position: touch.start_position,
-                                direction,
-                                speed,
-                                started_at: now,
-                                duration,
-                                emitted_distance,
-                            });
-                        }
+                    if let Some(fling) = self.tuning.fling(velocity) {
+                        let direction = fling.direction;
+                        // Prediction may have left the content ahead of
+                        // the raw release position. Emitting that
+                        // correction here would visibly snap the content
+                        // backwards just as the fling launches, so fold
+                        // it into the fling instead: start the curve
+                        // already advanced by the overshoot, keeping the
+                        // total travel exact while staying monotonic.
+                        let overshoot = -(f32::from(release_delta.x) * direction.x
+                            + f32::from(release_delta.y) * direction.y);
+                        let emitted_distance = if overshoot > 0. && overshoot < fling.distance {
+                            release_delta +=
+                                point(px(direction.x * overshoot), px(direction.y * overshoot));
+                            overshoot
+                        } else {
+                            0.
+                        };
+                        self.momentum = Some(Momentum {
+                            position: touch.start_position,
+                            direction,
+                            speed: fling.speed,
+                            started_at: now,
+                            duration: fling.duration,
+                            emitted_distance,
+                        });
                     }
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                         touch.start_position,
@@ -1082,13 +1110,14 @@ fn scroll_event(
 }
 
 /// Estimates the velocity a touch had at its newest sample.
-#[derive(Default)]
-struct VelocityTracker {
+#[derive(Clone, Debug, Default)]
+pub struct VelocityTracker {
     samples: VecDeque<(Instant, Point<Pixels>)>,
 }
 
 impl VelocityTracker {
-    fn push(&mut self, time: Instant, position: Point<Pixels>) {
+    /// Records where the touch was at `time`.
+    pub fn push(&mut self, time: Instant, position: Point<Pixels>) {
         self.samples.push_back((time, position));
         while self.samples.len() > VELOCITY_MAX_SAMPLES {
             self.samples.pop_front();
@@ -1097,6 +1126,24 @@ impl VelocityTracker {
 
     fn latest_sample_time(&self) -> Option<Instant> {
         self.samples.back().map(|(time, _)| *time)
+    }
+
+    /// Forgets every sample.
+    pub fn clear(&mut self) {
+        self.samples.clear();
+    }
+
+    /// The velocity of a touch released at `now`, in pixels per second: zero when it had already
+    /// stopped. The release itself adds no sample: it usually repeats the last position later.
+    pub fn release_velocity(&self, now: Instant) -> Point<f32> {
+        let stopped = self
+            .latest_sample_time()
+            .is_none_or(|latest| now.duration_since(latest) > VELOCITY_ASSUME_STOPPED_GAP);
+        if stopped {
+            Point::default()
+        } else {
+            self.velocity()
+        }
     }
 
     /// The velocity at the newest sample, in pixels per second.
