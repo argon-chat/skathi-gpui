@@ -120,6 +120,7 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
+    pub(crate) touch_keyboard: crate::touch_keyboard::TouchKeyboard,
 }
 
 impl WindowsWindowState {
@@ -329,6 +330,10 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
+            touch_keyboard: crate::touch_keyboard::TouchKeyboard::new(
+                hwnd,
+                context.validation_number,
+            ),
         }))
     }
 
@@ -887,6 +892,27 @@ impl PlatformWindow for WindowsWindow {
 
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.state.input_handler.take()
+    }
+
+    fn set_text_input_configuration(&mut self, configuration: gpui::TextInputConfiguration) {
+        self.0.touch_keyboard.set_mode(configuration.input_mode);
+    }
+
+    fn show_soft_keyboard(&self) {
+        self.0.touch_keyboard.request(true);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.0.touch_keyboard.request(false);
+    }
+
+    fn insets(&self) -> gpui::WindowInsets {
+        let height = self.state.logical_size.get().height.as_f32();
+        self.0.touch_keyboard.insets(height)
+    }
+
+    fn on_insets_changed(&self, callback: Box<dyn FnMut(gpui::WindowInsets)>) {
+        self.0.touch_keyboard.insets_changed.set(Some(callback));
     }
 
     fn prompt(

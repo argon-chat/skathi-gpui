@@ -30,6 +30,7 @@ mod skathi_raster;
 mod system_notifications;
 mod system_settings;
 mod touch;
+mod touch_keyboard;
 mod util;
 mod vsync;
 mod window;

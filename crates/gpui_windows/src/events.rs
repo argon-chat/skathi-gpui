@@ -36,6 +36,8 @@ pub(crate) const WM_GPUI_DOCUMENT_DRAG: u32 = WM_USER + 11;
 pub(crate) const WM_GPUI_WINDOW_MOVE: u32 = WM_USER + 12;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 13;
 pub(crate) const WM_GPUI_WINDOW_RESIZE: u32 = WM_USER + 14;
+/// From the touch keyboard's thread: the pane showed, moved or hid.
+pub(crate) const WM_GPUI_INPUT_PANE: u32 = WM_USER + 15;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -288,7 +290,8 @@ impl WindowsWindowInner {
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_GPU_DEVICE_LOST
-            | WM_GPUI_GPU_DEVICE_REMOVED => self.handle_gpui_events(handle, msg, wparam, lparam),
+            | WM_GPUI_GPU_DEVICE_REMOVED
+            | WM_GPUI_INPUT_PANE => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
         if let Some(n) = handled {
@@ -608,6 +611,7 @@ impl WindowsWindowInner {
     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
         self.state.haptics.borrow_mut().clear();
         self.state.pointer_lock.unlock();
+        self.touch_keyboard.stop();
         // The handle is invalid once this returns, while gpui may still ask for the bounds.
         self.state
             .destroyed
@@ -680,7 +684,11 @@ impl WindowsWindowInner {
         let pointer_id = wparam.loword() as u32;
         let mut kind = POINTER_INPUT_TYPE::default();
         // SAFETY: plain out-parameter.
-        let touch = unsafe { GetPointerType(pointer_id, &mut kind) }.is_ok() && kind == PT_TOUCH;
+        let known = unsafe { GetPointerType(pointer_id, &mut kind) }.is_ok();
+        let touch = known && kind == PT_TOUCH;
+        if msg == WM_POINTERDOWN && (touch || known && kind == PT_PEN) {
+            self.touch_keyboard.touched();
+        }
         if touch || self.state.touch.find(pointer_id).is_some() {
             return self.handle_touch_msg(handle, msg, pointer_id);
         }
@@ -1902,8 +1910,23 @@ impl WindowsWindowInner {
             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_GPU_DEVICE_REMOVED => self.handle_device_removed(),
+            WM_GPUI_INPUT_PANE => self.handle_input_pane(),
             _ => unreachable!(),
         }
+    }
+
+    fn handle_input_pane(&self) -> Option<isize> {
+        let height = self.state.logical_size.get().height.as_f32();
+        let insets = self.touch_keyboard.insets(height);
+        let callbacks = &self.touch_keyboard.insets_changed;
+        if let Some(mut callback) = callbacks.take() {
+            callback(insets);
+            match callbacks.take() {
+                Some(newer) => callbacks.set(Some(newer)),
+                None => callbacks.set(Some(callback)),
+            }
+        }
+        Some(0)
     }
 
     fn handle_device_removed(&self) -> Option<isize> {
@@ -1994,6 +2017,7 @@ impl WindowsWindowInner {
 
         self.state.callbacks.request_frame.set(Some(request_frame));
         self.update_ime_enabled(handle);
+        self.touch_keyboard.flush();
         log::trace!(target: "gpui_windows::vsync", "{} paint-end hwnd={:?}", crate::present_feedback::qpc_ns(crate::present_feedback::qpc()), handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 

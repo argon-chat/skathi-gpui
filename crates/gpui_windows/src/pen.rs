@@ -32,7 +32,8 @@ pub(crate) const TABLET_GESTURES_OFF: isize = (TABLET_DISABLE_PRESSANDHOLD
     | TABLET_DISABLE_FLICKFALLBACKKEYS) as isize;
 
 /// Turns off the Windows Ink visuals (tap ripples, the barrel and press-and-hold indicators) for
-/// `hwnd`: they draw over a stroke.
+/// `hwnd`: they draw over a stroke. For a finger only the right-click ones go: the system makes no
+/// right click here, the page's long press does.
 pub(crate) fn disable_feedback(hwnd: HWND) {
     let off = BOOL(0);
     for kind in [
@@ -42,6 +43,8 @@ pub(crate) fn disable_feedback(hwnd: HWND) {
         FEEDBACK_PEN_PRESSANDHOLD,
         FEEDBACK_PEN_RIGHTTAP,
         FEEDBACK_GESTURE_PRESSANDTAP,
+        FEEDBACK_TOUCH_PRESSANDHOLD,
+        FEEDBACK_TOUCH_RIGHTTAP,
     ] {
         // SAFETY: `off` outlives the call and its size is passed.
         unsafe {

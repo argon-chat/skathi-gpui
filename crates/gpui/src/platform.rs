@@ -3334,6 +3334,32 @@ pub struct TextInputConfiguration {
     pub suggestions: bool,
     /// The action advertised on a software keyboard's confirm ("enter") key.
     pub input_action: TextInputAction,
+    /// The kind of text expected, which picks a software keyboard's layout.
+    pub input_mode: TextInputMode,
+}
+
+/// The kind of text a field expects: HTML's `inputmode` values, plus password entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextInputMode {
+    /// Ordinary text.
+    #[default]
+    Text,
+    /// The field brings up no software keyboard of its own.
+    None,
+    /// Numbers with a decimal separator.
+    Decimal,
+    /// Digits only.
+    Numeric,
+    /// A telephone number.
+    Tel,
+    /// A search query.
+    Search,
+    /// An email address.
+    Email,
+    /// A URL.
+    Url,
+    /// A password: no suggestions or learning.
+    Password,
 }
 
 /// Automatic capitalization applied by software keyboards.
