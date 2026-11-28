@@ -1235,12 +1235,13 @@ impl WindowsWindowInner {
         }
     }
 
-    fn update_ime_enabled(&self, handle: HWND) {
+    /// Whether the input context was just re-attached.
+    fn update_ime_enabled(&self, handle: HWND) -> bool {
         let ime_enabled = self
             .with_input_handler(|input_handler| input_handler.query_accepts_text_input())
             .unwrap_or(false);
         if ime_enabled == self.state.ime_enabled.get() {
-            return;
+            return false;
         }
         self.state.ime_enabled.set(ime_enabled);
         unsafe {
@@ -1263,6 +1264,7 @@ impl WindowsWindowInner {
                     .log_err();
             }
         }
+        ime_enabled
     }
 
     fn handle_ime_composition(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
@@ -2016,8 +2018,8 @@ impl WindowsWindowInner {
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));
-        self.update_ime_enabled(handle);
-        self.touch_keyboard.flush();
+        let attached = self.update_ime_enabled(handle);
+        self.touch_keyboard.flush(attached);
         log::trace!(target: "gpui_windows::vsync", "{} paint-end hwnd={:?}", crate::present_feedback::qpc_ns(crate::present_feedback::qpc()), handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 

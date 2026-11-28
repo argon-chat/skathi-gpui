@@ -895,7 +895,7 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_text_input_configuration(&mut self, configuration: gpui::TextInputConfiguration) {
-        self.0.touch_keyboard.set_mode(configuration.input_mode);
+        self.0.touch_keyboard.set_configuration(&configuration);
     }
 
     fn show_soft_keyboard(&self) {
@@ -2246,7 +2246,7 @@ fn has_system_backdrop() -> bool {
     *HAS.get_or_init(|| windows_build().is_some_and(|build| build >= 22621))
 }
 
-fn windows_build() -> Option<u32> {
+pub(crate) fn windows_build() -> Option<u32> {
     let mut version = unsafe { std::mem::zeroed() };
     let status = unsafe { windows_sys::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
     (status >= 0).then_some(version.dwBuildNumber)
