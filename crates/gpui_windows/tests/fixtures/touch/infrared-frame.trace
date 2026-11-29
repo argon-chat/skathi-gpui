@@ -1,0 +1,33 @@
+# Synthetic, not a capture: an older infrared frame around a display, modelled on the
+# documented behaviour of such frames. Six contacts at most, no pressure, a contact box on some
+# frames and none on others (the mask without the contact area), a ghost that appears and is
+# gone a frame later, a contact that jumps, an up that never came before the id was used again,
+# and a contact whose device left while it was down (only the message's flags, cancelled).
+digitizer 0xc2
+maximum 6
+scale 1.25
+down 1 inrange|incontact|primary at=400,300 area=96,104
+down 2 inrange|incontact at=900,320
+update 1 inrange|incontact at=404,302 area=98,100
+update 2 inrange|incontact at=905,322
+# The ghost: a frame or two, then gone.
+down 3 inrange|incontact at=650,700 area=140,12
+up 3 inrange at=650,700
+# A jump of hundreds of pixels in one frame is delivered as it came.
+update 2 inrange|incontact at=1500,90
+# Contact 1's up was lost; the frame reuses its id for a new contact.
+down 1 inrange|incontact at=200,640
+update 1 inrange|incontact at=210,650
+update 1 inrange|incontact at=210,650
+up 1 inrange at=210,650
+down 4 inrange|incontact at=1000,500 area=120,120
+update 4 inrange|incontact at=1003,501 area=118,121
+up 4 canceled
+# A window that loses the contact to another capture cancels it.
+capture 2 inrange|incontact
+leave 2 -
+expect max-touch-points 6
+expect contacts 5
+expect peak 3
+expect ended 2
+expect cancelled 3

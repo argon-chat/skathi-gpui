@@ -43,6 +43,15 @@ pub fn linux_max_touch_points() -> u32 {
     gpui_linux::max_touch_points()
 }
 
+/// Whether the Linux display server's seat has a mouse.
+#[cfg(all(
+    any(target_os = "linux", target_os = "freebsd"),
+    not(target_env = "ohos")
+))]
+pub fn linux_mouse_present() -> bool {
+    gpui_linux::mouse_present()
+}
+
 #[cfg(target_family = "wasm")]
 pub fn application_with_web_backend(backend_preference: WebBackendPreference) -> gpui::Application {
     let platform = Rc::new(gpui_web::WebPlatform::new_with_backend(

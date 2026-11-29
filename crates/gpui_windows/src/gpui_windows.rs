@@ -31,6 +31,7 @@ mod system_notifications;
 mod system_settings;
 mod touch;
 mod touch_keyboard;
+mod touch_trace;
 mod util;
 mod vsync;
 mod window;
@@ -77,5 +78,6 @@ pub use directx12::{
 pub use frame_pacing::{pace_frames, pace_frames_from_frame, wake_frames};
 pub use platform::WindowsPlatform;
 pub use profiling::{FrameProfilerCallbacks, set_frame_profiler};
+pub use touch::{max_touch_points, mouse_present};
 
 pub(crate) use windows::Win32::Foundation::HWND;

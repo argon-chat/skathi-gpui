@@ -1,0 +1,22 @@
+# Synthetic, not a capture: a USB touch frame unplugged while two fingers are down. The seat
+# loses its touch capability, the contacts end as cancelled and maxTouchPoints falls to 0; plugged
+# back in, it is 10 again. One contact reports an orientation without a shape.
+capability touch
+expect max-touch-points 10
+down 0 3 100 100
+orientation 0 -30
+down 1 3 300 100
+frame
+motion 1 310 104
+capability none
+expect max-touch-points 0
+expect live 0
+capability touch
+expect max-touch-points 10
+down 0 3 50 50
+frame
+up 0
+frame
+expect contacts 3
+expect ended 1
+expect cancelled 2

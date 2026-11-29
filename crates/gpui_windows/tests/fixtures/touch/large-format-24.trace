@@ -1,0 +1,83 @@
+# Synthetic, not a capture: a large-format external frame whose Contact Count Maximum is 32,
+# modelled on Microsoft's touchscreen HID guidance. Twenty-four contacts at once, each with a
+# large bounding box and no pressure or orientation.
+digitizer 0xc2
+maximum 32
+scale 1
+down 1 inrange|incontact|primary at=80,200 area=64,64
+down 2 inrange|incontact at=300,200 area=64,64
+down 3 inrange|incontact at=520,200 area=64,64
+down 4 inrange|incontact at=740,200 area=64,64
+down 5 inrange|incontact at=960,200 area=64,64
+down 6 inrange|incontact at=1180,200 area=64,64
+down 7 inrange|incontact at=1400,200 area=64,64
+down 8 inrange|incontact at=1620,200 area=64,64
+down 9 inrange|incontact at=80,460 area=64,64
+down 10 inrange|incontact at=300,460 area=64,64
+down 11 inrange|incontact at=520,460 area=64,64
+down 12 inrange|incontact at=740,460 area=64,64
+down 13 inrange|incontact at=960,460 area=64,64
+down 14 inrange|incontact at=1180,460 area=64,64
+down 15 inrange|incontact at=1400,460 area=64,64
+down 16 inrange|incontact at=1620,460 area=64,64
+down 17 inrange|incontact at=80,720 area=64,64
+down 18 inrange|incontact at=300,720 area=64,64
+down 19 inrange|incontact at=520,720 area=64,64
+down 20 inrange|incontact at=740,720 area=64,64
+down 21 inrange|incontact at=960,720 area=64,64
+down 22 inrange|incontact at=1180,720 area=64,64
+down 23 inrange|incontact at=1400,720 area=64,64
+down 24 inrange|incontact at=1620,720 area=64,64
+update 1 inrange|incontact at=92,207 area=60,66
+update 2 inrange|incontact at=312,207 area=60,66
+update 3 inrange|incontact at=532,207 area=60,66
+update 4 inrange|incontact at=752,207 area=60,66
+update 5 inrange|incontact at=972,207 area=60,66
+update 6 inrange|incontact at=1192,207 area=60,66
+update 7 inrange|incontact at=1412,207 area=60,66
+update 8 inrange|incontact at=1632,207 area=60,66
+update 9 inrange|incontact at=92,467 area=60,66
+update 10 inrange|incontact at=312,467 area=60,66
+update 11 inrange|incontact at=532,467 area=60,66
+update 12 inrange|incontact at=752,467 area=60,66
+update 13 inrange|incontact at=972,467 area=60,66
+update 14 inrange|incontact at=1192,467 area=60,66
+update 15 inrange|incontact at=1412,467 area=60,66
+update 16 inrange|incontact at=1632,467 area=60,66
+update 17 inrange|incontact at=92,727 area=60,66
+update 18 inrange|incontact at=312,727 area=60,66
+update 19 inrange|incontact at=532,727 area=60,66
+update 20 inrange|incontact at=752,727 area=60,66
+update 21 inrange|incontact at=972,727 area=60,66
+update 22 inrange|incontact at=1192,727 area=60,66
+update 23 inrange|incontact at=1412,727 area=60,66
+update 24 inrange|incontact at=1632,727 area=60,66
+up 1 inrange at=92,207 area=0,0
+up 2 inrange at=312,207 area=0,0
+up 3 inrange at=532,207 area=0,0
+up 4 inrange at=752,207 area=0,0
+up 5 inrange at=972,207 area=0,0
+up 6 inrange at=1192,207 area=0,0
+up 7 inrange at=1412,207 area=0,0
+up 8 inrange at=1632,207 area=0,0
+up 9 inrange at=92,467 area=0,0
+up 10 inrange at=312,467 area=0,0
+up 11 inrange at=532,467 area=0,0
+up 12 inrange at=752,467 area=0,0
+up 13 inrange at=972,467 area=0,0
+up 14 inrange at=1192,467 area=0,0
+up 15 inrange at=1412,467 area=0,0
+up 16 inrange at=1632,467 area=0,0
+up 17 inrange at=92,727 area=0,0
+up 18 inrange at=312,727 area=0,0
+up 19 inrange at=532,727 area=0,0
+up 20 inrange at=752,727 area=0,0
+up 21 inrange at=972,727 area=0,0
+up 22 inrange at=1192,727 area=0,0
+up 23 inrange at=1412,727 area=0,0
+up 24 inrange at=1632,727 area=0,0
+expect max-touch-points 32
+expect contacts 24
+expect peak 24
+expect ended 24
+expect cancelled 0

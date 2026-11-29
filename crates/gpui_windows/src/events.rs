@@ -690,15 +690,19 @@ impl WindowsWindowInner {
             self.touch_keyboard.touched();
         }
         if touch || self.state.touch.find(pointer_id).is_some() {
-            return self.handle_touch_msg(handle, msg, pointer_id);
+            return self.handle_touch_msg(handle, msg, wparam);
         }
         self.handle_pen_msg(handle, msg, wparam)
     }
 
     /// A finger's pointer message as a [`TouchEvent`]. Always handled, so the system neither
     /// promotes the contact to mouse input nor runs its own gestures on it.
-    fn handle_touch_msg(&self, handle: HWND, msg: u32, pointer_id: u32) -> Option<isize> {
+    fn handle_touch_msg(&self, handle: HWND, msg: u32, wparam: WPARAM) -> Option<isize> {
+        let pointer_id = wparam.loword() as u32;
+        let message_flags = wparam.hiword() as u32;
         let reading = crate::touch::read(handle, pointer_id);
+        let scale = self.state.scale_factor.get();
+        crate::touch_trace::record(msg, pointer_id, message_flags, reading.as_ref(), scale);
         if let Some(drag) = self.state.touch.drag()
             && drag.pointer_id == pointer_id
         {
@@ -713,39 +717,13 @@ impl WindowsWindowInner {
             }
             return Some(0);
         }
-        let tracked = self.state.touch.find(pointer_id);
-        let scale = self.state.scale_factor.get();
-        // A contact that can no longer be read (its window lost it) still ends, where it was.
-        let flags = reading.map_or(0, |r| r.pointer_flags);
-        let Some(phase) = crate::touch::phase(msg, flags, tracked.is_some()) else {
-            return Some(0);
-        };
-        let event = match (reading, tracked) {
-            (Some(r), Some((id, _))) => {
-                let event = r.event(id, phase, scale);
-                let changed = self.state.touch.moved(pointer_id, &event, r.screen);
-                if phase == TouchPhase::Moved && !changed {
-                    return Some(0);
-                }
-                event
-            }
-            (Some(r), None) => {
-                let event = r.event(TouchId(0), phase, scale);
-                let id = self.state.touch.start(pointer_id, &event, r.screen);
-                TouchEvent { id, ..event }
-            }
-            (None, Some((id, position))) => TouchEvent {
-                id,
-                phase,
-                position,
-                ..Default::default()
-            },
-            (None, None) => return Some(0),
-        };
-        if matches!(phase, TouchPhase::Ended | TouchPhase::Cancelled) {
-            self.state.touch.end(pointer_id);
+        let events =
+            self.state
+                .touch
+                .apply(msg, pointer_id, message_flags, reading.as_ref(), scale);
+        for event in events {
+            self.deliver_touch(event);
         }
-        self.deliver_touch(event);
         Some(0)
     }
 

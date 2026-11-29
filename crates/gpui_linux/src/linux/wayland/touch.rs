@@ -5,7 +5,7 @@
 //! buffer or fractional scale), for positions and contact shapes alike. `wl_touch` reports no
 //! pressure: force stays absent.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use super::*;
 use gpui::{TouchEvent, TouchId};
@@ -27,6 +27,18 @@ pub fn max_touch_points() -> u32 {
 
 pub(super) fn set_seat_touch(touch: bool) {
     TOUCH_POINTS.store(if touch { SEAT_TOUCH_POINTS } else { 0 }, Ordering::Relaxed);
+}
+
+/// True until a Wayland seat says otherwise.
+static SEAT_POINTER: AtomicBool = AtomicBool::new(true);
+
+/// The seat has a pointer capability: a mouse, for `pointer` and `hover`.
+pub fn mouse_present() -> bool {
+    SEAT_POINTER.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_seat_pointer(pointer: bool) {
+    SEAT_POINTER.store(pointer, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -327,6 +339,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        super::touch_trace::record(&event);
         let client = this.get_client();
         let mut state = client.borrow_mut();
         let events = match event {
@@ -420,6 +433,7 @@ pub(super) fn set_capability(
     touch: Option<bool>,
 ) -> Vec<(ObjectId, TouchEvent)> {
     set_seat_touch(touch == Some(true));
+    super::touch_trace::record_capability(touch == Some(true));
     let (released, cancels) = match touch {
         Some(touch) => state.touch.capability(touch, || seat.get_touch(qh, ())),
         None => state.touch.lose(),

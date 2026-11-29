@@ -330,6 +330,8 @@ pub(crate) fn take_wayland_socket_from_environment() -> Option<UnixStream> {
 mod tablet;
 #[path = "touch.rs"]
 pub(crate) mod touch;
+#[path = "touch_trace.rs"]
+mod touch_trace;
 
 #[derive(Clone)]
 pub struct Globals {
@@ -2400,6 +2402,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_pointer = Some(pointer);
             }
+            touch::set_seat_pointer(capabilities.contains(wl_seat::Capability::Pointer));
             let cancels = touch::set_capability(
                 &mut state,
                 seat,

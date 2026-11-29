@@ -107,6 +107,71 @@ impl TouchTracker {
         out
     }
 
+    /// What one finger's pointer message means for the app, in order. `message_flags` are the
+    /// message's own (the high word of `wParam`): all there is once the pointer cannot be read,
+    /// as when its device departed. A down on a pointer id still tracked cancels the contact whose
+    /// up was lost before the new one starts.
+    pub(crate) fn apply(
+        &self,
+        msg: u32,
+        pointer_id: u32,
+        message_flags: u32,
+        reading: Option<&TouchReading>,
+        scale: f32,
+    ) -> Vec<TouchEvent> {
+        let tracked = self.find(pointer_id);
+        let flags = reading.map_or(message_flags, |r| r.pointer_flags);
+        let Some(phase) = phase(msg, flags, tracked.is_some()) else {
+            return Vec::new();
+        };
+        let Some(r) = reading else {
+            let Some((id, position)) = tracked else {
+                return Vec::new();
+            };
+            let phase = match phase {
+                TouchPhase::Started => TouchPhase::Cancelled,
+                TouchPhase::Moved => return Vec::new(),
+                end => end,
+            };
+            self.end(pointer_id);
+            return vec![TouchEvent {
+                id,
+                phase,
+                position,
+                ..Default::default()
+            }];
+        };
+        let mut out = Vec::new();
+        let event = match tracked {
+            Some((id, _)) if phase != TouchPhase::Started => {
+                let event = r.event(id, phase, scale);
+                if !self.moved(pointer_id, &event, r.screen) && phase == TouchPhase::Moved {
+                    return out;
+                }
+                event
+            }
+            replaced => {
+                if let Some((id, position)) = replaced {
+                    self.end(pointer_id);
+                    out.push(TouchEvent {
+                        id,
+                        phase: TouchPhase::Cancelled,
+                        position,
+                        ..Default::default()
+                    });
+                }
+                let event = r.event(TouchId(0), phase, scale);
+                let id = self.start(pointer_id, &event, r.screen);
+                TouchEvent { id, ..event }
+            }
+        };
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            self.end(pointer_id);
+        }
+        out.push(event);
+        out
+    }
+
     pub(crate) fn drag(&self) -> Option<Drag> {
         self.drag.get()
     }
@@ -215,17 +280,17 @@ impl TouchReading {
 }
 
 /// What a touch message means for the contact, given whether it is being tracked. A contact the
-/// system cancels (palm rejection, among others) never starts, or ends as cancelled.
+/// system cancels (palm rejection, a device departing abruptly) never starts, or ends as
+/// cancelled. A hovering pointer (in range, not in contact) is no contact: the web has no
+/// hovering touch, and Chromium drops these updates too.
 pub(crate) fn phase(msg: u32, pointer_flags: u32, tracked: bool) -> Option<TouchPhase> {
     let flag = |f: POINTER_FLAGS| pointer_flags & f.0 != 0;
     if flag(POINTER_FLAG_CANCELED) {
         return tracked.then_some(TouchPhase::Cancelled);
     }
     match (msg, tracked) {
-        (WM_POINTERDOWN, false) => Some(TouchPhase::Started),
-        (WM_POINTERDOWN | WM_POINTERUPDATE, true) if flag(POINTER_FLAG_INCONTACT) => {
-            Some(TouchPhase::Moved)
-        }
+        (WM_POINTERDOWN, _) => Some(TouchPhase::Started),
+        (WM_POINTERUPDATE, true) if flag(POINTER_FLAG_INCONTACT) => Some(TouchPhase::Moved),
         (WM_POINTERUPDATE | WM_POINTERUP, true) => Some(TouchPhase::Ended),
         (WM_POINTERLEAVE | WM_POINTERCAPTURECHANGED, true) => Some(TouchPhase::Cancelled),
         _ => None,
@@ -259,6 +324,36 @@ pub(crate) fn read(hwnd: HWND, pointer_id: u32) -> Option<TouchReading> {
         orientation: info.orientation,
         pressure: info.pressure,
     })
+}
+
+/// `navigator.maxTouchPoints` from `SM_DIGITIZER` and `SM_MAXIMUMTOUCHES`, as Chromium reads
+/// them: 0 unless a touch digitizer is ready. A pen digitizer is no touch screen.
+pub(crate) fn touch_points(digitizer: i32, maximum: i32) -> u32 {
+    let digitizer = digitizer as u32;
+    let touch = digitizer & (NID_INTEGRATED_TOUCH | NID_EXTERNAL_TOUCH) != 0;
+    if digitizer & NID_READY != 0 && touch {
+        maximum.max(0) as u32
+    } else {
+        0
+    }
+}
+
+/// How many contacts the touch screens report at once, read afresh: digitizers come and go.
+pub fn max_touch_points() -> u32 {
+    // SAFETY: no pointers.
+    let (digitizer, maximum) = unsafe {
+        (
+            GetSystemMetrics(SM_DIGITIZER),
+            GetSystemMetrics(SM_MAXIMUMTOUCHES),
+        )
+    };
+    touch_points(digitizer, maximum)
+}
+
+/// A mouse is installed (`SM_MOUSEPRESENT`, which Chromium's `pointer` and `hover` follow).
+pub fn mouse_present() -> bool {
+    // SAFETY: no pointers.
+    unsafe { GetSystemMetrics(SM_MOUSEPRESENT) != 0 }
 }
 
 #[cfg(test)]

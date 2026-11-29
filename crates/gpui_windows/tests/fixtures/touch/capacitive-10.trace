@@ -1,0 +1,43 @@
+# Synthetic, not a capture: a projected-capacitive screen modelled on Microsoft's touchscreen
+# HID guidance. Ten contacts with Confidence set, a bounding box (Width/Height, zero on lift)
+# and Pressure; no Azimuth, so no orientation. Integrated touch, multi-input, ready.
+digitizer 0xc1
+maximum 10
+scale 1.5
+down 101 inrange|incontact|primary|confidence at=120,400 area=29,37 pressure=310
+down 102 inrange|incontact|confidence at=240,400 area=30,38 pressure=320
+down 103 inrange|incontact|confidence at=360,400 area=31,39 pressure=330
+down 104 inrange|incontact|confidence at=480,400 area=32,40 pressure=340
+down 105 inrange|incontact|confidence at=600,400 area=33,41 pressure=350
+down 106 inrange|incontact|confidence at=720,400 area=34,42 pressure=360
+down 107 inrange|incontact|confidence at=840,400 area=35,43 pressure=370
+down 108 inrange|incontact|confidence at=960,400 area=36,44 pressure=380
+down 109 inrange|incontact|confidence at=1080,400 area=37,45 pressure=390
+down 110 inrange|incontact|confidence at=1200,400 area=38,46 pressure=400
+update 101 inrange|incontact|confidence at=123,411 area=31,39 pressure=425
+update 102 inrange|incontact|confidence at=243,412 area=32,40 pressure=430
+update 103 inrange|incontact|confidence at=363,413 area=33,41 pressure=435
+update 104 inrange|incontact|confidence at=483,414 area=34,42 pressure=440
+update 105 inrange|incontact|confidence at=603,415 area=35,43 pressure=445
+update 106 inrange|incontact|confidence at=723,416 area=36,44 pressure=450
+update 107 inrange|incontact|confidence at=843,417 area=37,45 pressure=455
+update 108 inrange|incontact|confidence at=963,418 area=38,46 pressure=460
+update 109 inrange|incontact|confidence at=1083,419 area=39,47 pressure=465
+update 110 inrange|incontact|confidence at=1203,420 area=40,48 pressure=470
+# A finger held still: the same reading again reports no move.
+update 110 inrange|incontact|confidence at=1203,420 area=40,48 pressure=470
+up 101 inrange|confidence at=123,411 area=0,0 pressure=0
+up 102 inrange|confidence at=243,412 area=0,0 pressure=0
+up 103 inrange|confidence at=363,413 area=0,0 pressure=0
+up 104 inrange|confidence at=483,414 area=0,0 pressure=0
+up 105 inrange|confidence at=603,415 area=0,0 pressure=0
+up 106 inrange|confidence at=723,416 area=0,0 pressure=0
+up 107 inrange|confidence at=843,417 area=0,0 pressure=0
+up 108 inrange|confidence at=963,418 area=0,0 pressure=0
+up 109 inrange|confidence at=1083,419 area=0,0 pressure=0
+up 110 inrange|confidence at=1203,420 area=0,0 pressure=0
+expect max-touch-points 10
+expect contacts 10
+expect peak 10
+expect ended 10
+expect cancelled 0

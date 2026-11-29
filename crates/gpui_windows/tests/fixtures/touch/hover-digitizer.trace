@@ -1,0 +1,25 @@
+# Synthetic, not a capture: a pen-and-touch digitizer that reports touch pointers in range
+# before and after contact (in range without in contact), modelled on the pointer flags'
+# documentation. A finger hovers, touches, lifts and hovers again; another only hovers and leaves;
+# a third is cancelled by the system from its first message (palm or pen arbitration).
+digitizer 0xc5
+maximum 10
+scale 2
+update 4 new|inrange at=800,600 area=0,0
+update 4 inrange at=802,598 area=0,0
+down 4 inrange|incontact|primary at=804,596 area=22,30 pressure=600
+update 4 inrange|incontact at=810,590 area=24,30 pressure=640
+up 4 inrange at=810,590 area=0,0 pressure=0
+update 4 inrange at=812,580 area=0,0
+leave 4 -
+update 9 new|inrange at=100,100
+update 9 inrange at=120,110
+leave 9 -
+down 11 inrange|incontact|canceled at=300,300 area=180,160
+update 11 inrange|incontact|canceled at=301,300 area=180,160
+up 11 canceled at=301,300
+expect max-touch-points 10
+expect contacts 1
+expect peak 1
+expect ended 1
+expect cancelled 0

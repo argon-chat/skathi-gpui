@@ -1,0 +1,18 @@
+# Synthetic, not a capture: a single-touch resistive panel, modelled on its documented
+# behaviour. One contact at a time, no contact area, pressure or orientation in the touch mask.
+# Integrated touch, ready, no multi-input.
+digitizer 0x81
+maximum 1
+scale 1
+down 1 inrange|incontact|primary at=512,384
+update 1 inrange|incontact at=515,380
+update 1 inrange|incontact at=530,372
+up 1 inrange at=530,372
+leave 1 -
+down 1 inrange|incontact|primary at=100,100
+up 1 inrange at=100,100
+expect max-touch-points 1
+expect contacts 2
+expect peak 1
+expect ended 2
+expect cancelled 0

@@ -1,0 +1,19 @@
+# Synthetic, not a capture: a single-touch resistive panel. One contact at a time, no shape or
+# orientation; a repeated position is no move.
+capability touch
+down 0 3 512 384
+frame
+motion 0 515 380
+frame
+motion 0 515 380
+frame
+up 0
+frame
+down 0 3 100 100
+frame
+up 0
+frame
+expect contacts 2
+expect peak 1
+expect ended 2
+expect cancelled 0

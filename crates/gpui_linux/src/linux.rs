@@ -65,3 +65,11 @@ pub fn max_touch_points() -> u32 {
     #[cfg(not(feature = "wayland"))]
     0
 }
+
+/// Whether the display server's seat has a mouse: on Wayland its pointer capability, else true.
+pub fn mouse_present() -> bool {
+    #[cfg(feature = "wayland")]
+    return wayland::touch::mouse_present();
+    #[cfg(not(feature = "wayland"))]
+    true
+}
