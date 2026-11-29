@@ -78,6 +78,6 @@ pub use directx12::{
 pub use frame_pacing::{pace_frames, pace_frames_from_frame, wake_frames};
 pub use platform::WindowsPlatform;
 pub use profiling::{FrameProfilerCallbacks, set_frame_profiler};
-pub use touch::{max_touch_points, mouse_present};
+pub use touch::{max_touch_points, pointer_kinds_present};
 
 pub(crate) use windows::Win32::Foundation::HWND;

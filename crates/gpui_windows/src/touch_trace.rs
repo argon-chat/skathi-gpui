@@ -1,6 +1,7 @@
 //! Touch traces: a finger's pointer messages as text, one per line. The touch tests replay them
 //! (`tests/fixtures/touch/*.trace`) through [`crate::touch::TouchTracker::apply`]; setting
-//! `GPUI_TOUCH_TRACE` to a file path records the same lines from a running app (off unless set).
+//! `GPUI_TOUCH_TRACE` to a file path records the same lines from a running app, each process to
+//! its own file (`touch.trace` as `touch-<pid>.trace`); off unless set.
 //!
 //! ```text
 //! # a comment
@@ -24,6 +25,7 @@
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::UI::{Input::Pointer::*, WindowsAndMessaging::*};
@@ -98,13 +100,25 @@ struct Sink {
     scale: Option<f32>,
 }
 
+/// `touch.trace` becomes `touch-<pid>.trace`: a child process inherits the variable.
+fn own_file(path: &Path, pid: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(match path.extension() {
+        Some(ext) => format!("{stem}-{pid}.{}", ext.to_string_lossy()),
+        None => format!("{stem}-{pid}"),
+    })
+}
+
 fn open() -> Option<Mutex<Sink>> {
-    let path = std::env::var_os("GPUI_TOUCH_TRACE")?;
+    let path = own_file(
+        Path::new(&std::env::var_os("GPUI_TOUCH_TRACE")?),
+        std::process::id(),
+    );
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .map_err(|e| log::error!("touch trace {}: {e}", path.to_string_lossy()))
+        .map_err(|e| log::error!("touch trace {}: {e}", path.display()))
         .ok()?;
     // SAFETY: no pointers.
     let (digitizer, maximum) = unsafe {

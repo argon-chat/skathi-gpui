@@ -216,6 +216,10 @@ impl WindowsWindowInner {
             | WM_POINTERLEAVE
             | WM_POINTERCAPTURECHANGED => self.handle_pointer_msg(handle, msg, wparam),
             crate::pen::WM_TABLET_QUERYSYSTEMGESTURESTATUS => Some(crate::pen::TABLET_GESTURES_OFF),
+            WM_POINTERDEVICECHANGE | WM_DEVICECHANGE => {
+                crate::touch::devices_changed();
+                None
+            }
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_INPUT => self.handle_raw_input_msg(lparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(),
@@ -703,19 +707,17 @@ impl WindowsWindowInner {
         let reading = crate::touch::read(handle, pointer_id);
         let scale = self.state.scale_factor.get();
         crate::touch_trace::record(msg, pointer_id, message_flags, reading.as_ref(), scale);
-        if let Some(drag) = self.state.touch.drag()
-            && drag.pointer_id == pointer_id
+        match self
+            .state
+            .touch
+            .drag_step(msg, pointer_id, message_flags, reading.as_ref())
         {
-            match reading {
-                Some(r)
-                    if crate::touch::phase(msg, r.pointer_flags, true)
-                        == Some(TouchPhase::Moved) =>
-                {
-                    crate::touch::drag_to(handle, &drag, r.screen)
-                }
-                _ => self.state.touch.set_drag(None),
+            Some(crate::touch::DragStep::Follow(drag, screen)) => {
+                crate::touch::drag_to(handle, &drag, screen);
+                return Some(0);
             }
-            return Some(0);
+            Some(crate::touch::DragStep::Stop) => return Some(0),
+            Some(crate::touch::DragStep::Release) | None => {}
         }
         let events =
             self.state
@@ -1393,6 +1395,11 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
+        // SAFETY: plain arguments. For WM_POINTERDEVICECHANGE, which a window gets only once
+        // registered.
+        let _ = unsafe {
+            windows::Win32::UI::Controls::RegisterPointerDeviceNotifications(handle, false)
+        };
         if self.hide_title_bar {
             notify_frame_changed(handle);
             Some(0)
@@ -1775,6 +1782,8 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        // "ConvertibleSlateMode" and "SystemDockMode" among others.
+        crate::touch::devices_changed();
         if wparam.0 != 0 {
             self.state.click_state.system_update(wparam.0);
             self.state.border_offset.update(handle).log_err();

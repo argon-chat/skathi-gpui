@@ -3,7 +3,7 @@
 //! touch gestures over it.
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use gpui::{Pixels, Point, Size, TouchEvent, TouchId, TouchPhase, point, px, size};
 use windows::Win32::{
@@ -107,10 +107,8 @@ impl TouchTracker {
         out
     }
 
-    /// What one finger's pointer message means for the app, in order. `message_flags` are the
-    /// message's own (the high word of `wParam`): all there is once the pointer cannot be read,
-    /// as when its device departed. A down on a pointer id still tracked cancels the contact whose
-    /// up was lost before the new one starts.
+    /// The events one finger message makes. `message_flags` (the high word of `wParam`) stand in
+    /// for a pointer that can no longer be read.
     pub(crate) fn apply(
         &self,
         msg: u32,
@@ -172,13 +170,42 @@ impl TouchTracker {
         out
     }
 
-    pub(crate) fn drag(&self) -> Option<Drag> {
-        self.drag.get()
-    }
-
     pub(crate) fn set_drag(&self, drag: Option<Drag>) {
         self.drag.set(drag);
     }
+
+    /// What a message does to the window drag a finger drives; `None` for any other finger. A
+    /// down on the drag's pointer id ends the drag and starts a contact.
+    pub(crate) fn drag_step(
+        &self,
+        msg: u32,
+        pointer_id: u32,
+        message_flags: u32,
+        reading: Option<&TouchReading>,
+    ) -> Option<DragStep> {
+        let drag = self.drag.get().filter(|d| d.pointer_id == pointer_id)?;
+        let flags = reading.map_or(message_flags, |r| r.pointer_flags);
+        let phase = phase(msg, flags, true);
+        if let (Some(TouchPhase::Moved), Some(r)) = (phase, reading) {
+            return Some(DragStep::Follow(drag, r.screen));
+        }
+        self.drag.set(None);
+        Some(if phase == Some(TouchPhase::Started) {
+            DragStep::Release
+        } else {
+            DragStep::Stop
+        })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum DragStep {
+    /// The finger moved: the window follows it to this screen position.
+    Follow(Drag, (f32, f32)),
+    /// The drag is over and the message spent.
+    Stop,
+    /// The drag is over and the message starts a contact.
+    Release,
 }
 
 /// Where `drag` puts the window with the finger at `screen`.
@@ -279,10 +306,8 @@ impl TouchReading {
     }
 }
 
-/// What a touch message means for the contact, given whether it is being tracked. A contact the
-/// system cancels (palm rejection, a device departing abruptly) never starts, or ends as
-/// cancelled. A hovering pointer (in range, not in contact) is no contact: the web has no
-/// hovering touch, and Chromium drops these updates too.
+/// What a touch message means for the contact, given whether it is tracked. A hovering finger
+/// (in range, not in contact) is no contact, as in Chromium.
 pub(crate) fn phase(msg: u32, pointer_flags: u32, tracked: bool) -> Option<TouchPhase> {
     let flag = |f: POINTER_FLAGS| pointer_flags & f.0 != 0;
     if flag(POINTER_FLAG_CANCELED) {
@@ -338,22 +363,107 @@ pub(crate) fn touch_points(digitizer: i32, maximum: i32) -> u32 {
     }
 }
 
-/// How many contacts the touch screens report at once, read afresh: digitizers come and go.
-pub fn max_touch_points() -> u32 {
-    // SAFETY: no pointers.
-    let (digitizer, maximum) = unsafe {
-        (
-            GetSystemMetrics(SM_DIGITIZER),
-            GetSystemMetrics(SM_MAXIMUMTOUCHES),
-        )
-    };
-    touch_points(digitizer, maximum)
+/// What Chromium's `IsDeviceUsedAsATablet` reads (base/win/win_util.cc).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Posture {
+    /// `SM_MAXIMUMTOUCHES`.
+    pub(crate) maximum_touches: i32,
+    /// `SM_SYSTEMDOCKED`.
+    pub(crate) docked: bool,
+    /// `GetAutoRotationState`, when it answered.
+    pub(crate) rotation: Option<i32>,
+    /// `PowerDeterminePlatformRoleEx(POWER_PLATFORM_ROLE_V2)`.
+    pub(crate) role: i32,
+    /// `SM_CONVERTIBLESLATEMODE`: 0 in slate mode.
+    pub(crate) convertible_slate_mode: i32,
 }
 
-/// A mouse is installed (`SM_MOUSEPRESENT`, which Chromium's `pointer` and `hover` follow).
-pub fn mouse_present() -> bool {
+/// The device is a tablet in hand: it has touch, is not docked, can rotate, and is a slate, or a
+/// convertible in slate mode. Chromium then reports a coarse pointer and no hover, whatever
+/// `SM_MOUSEPRESENT` says.
+pub(crate) fn used_as_tablet(p: &Posture) -> bool {
+    use windows::Win32::Devices::Display::{AR_LAPTOP, AR_NOSENSOR, AR_NOT_SUPPORTED};
+    use windows::Win32::System::Power::{PlatformRoleMobile, PlatformRoleSlate};
+    if p.maximum_touches == 0 || p.docked {
+        return false;
+    }
+    let fixed = AR_NOT_SUPPORTED.0 | AR_LAPTOP.0 | AR_NOSENSOR.0;
+    if p.rotation.is_some_and(|r| r & fixed != 0) {
+        return false;
+    }
+    (p.role == PlatformRoleMobile.0 || p.role == PlatformRoleSlate.0)
+        && p.convertible_slate_mode == 0
+}
+
+/// The pointing devices as Chromium's `GetAvailablePointerAndHoverTypesImpl` sees them: a fine
+/// pointer that hovers, a coarse one.
+pub(crate) fn pointer_kinds(tablet: bool, touch_points: u32, mouse: bool) -> (bool, bool) {
+    if tablet {
+        (false, true)
+    } else {
+        (mouse, touch_points > 0)
+    }
+}
+
+const STALE: u32 = u32::MAX;
+
+/// Touch points in the low 16 bits, a fine pointer at bit 16, a coarse one at bit 17; `STALE`
+/// until read, and again after a device or settings change.
+static DEVICES: AtomicU32 = AtomicU32::new(STALE);
+
+fn read_devices() -> u32 {
+    use windows::Win32::Devices::Display::{AR_STATE, GetAutoRotationState};
+    use windows::Win32::System::Power::{POWER_PLATFORM_ROLE_V2, PowerDeterminePlatformRoleEx};
     // SAFETY: no pointers.
-    unsafe { GetSystemMetrics(SM_MOUSEPRESENT) != 0 }
+    let metric = |m| unsafe { GetSystemMetrics(m) };
+    let points = touch_points(metric(SM_DIGITIZER), metric(SM_MAXIMUMTOUCHES));
+    let mut rotation = AR_STATE::default();
+    // SAFETY: plain out-parameter.
+    let rotation = unsafe { GetAutoRotationState(&mut rotation) }
+        .as_bool()
+        .then_some(rotation.0);
+    let posture = Posture {
+        maximum_touches: metric(SM_MAXIMUMTOUCHES),
+        docked: metric(SM_SYSTEMDOCKED) != 0,
+        rotation,
+        // SAFETY: no pointers.
+        role: unsafe { PowerDeterminePlatformRoleEx(POWER_PLATFORM_ROLE_V2) }.0,
+        convertible_slate_mode: metric(SM_CONVERTIBLESLATEMODE),
+    };
+    let (fine, coarse) = pointer_kinds(
+        used_as_tablet(&posture),
+        points,
+        metric(SM_MOUSEPRESENT) != 0,
+    );
+    points.min(0xffff) | (fine as u32) << 16 | (coarse as u32) << 17
+}
+
+fn devices() -> u32 {
+    match DEVICES.load(Ordering::Relaxed) {
+        STALE => {
+            let now = read_devices();
+            DEVICES.store(now, Ordering::Relaxed);
+            now
+        }
+        known => known,
+    }
+}
+
+/// A digitizer, a mouse or the device's posture may have changed: read them again when next asked.
+pub(crate) fn devices_changed() {
+    DEVICES.store(STALE, Ordering::Relaxed);
+}
+
+/// How many contacts the touch screens report at once.
+pub fn max_touch_points() -> u32 {
+    devices() & 0xffff
+}
+
+/// Whether there is a fine pointer that hovers and a coarse one, for `pointer` and `hover`: the
+/// mouse and the touch screen, or only a coarse one while the device is used as a tablet.
+pub fn pointer_kinds_present() -> (bool, bool) {
+    let d = devices();
+    (d & 1 << 16 != 0, d & 1 << 17 != 0)
 }
 
 #[cfg(test)]
@@ -480,6 +590,137 @@ mod tests {
         let phases: Vec<TouchPhase> = out.iter().map(|e| e.phase).collect();
         assert_eq!(phases, [Cancelled, Started]);
         assert_eq!(tracker.outbox(touch(Moved, 2.0), true).len(), 1);
+    }
+
+    #[test]
+    fn a_down_on_the_dragging_fingers_id_ends_the_drag_and_starts_a_contact() {
+        let tracker = TouchTracker::default();
+        let drag = Drag {
+            pointer_id: 5,
+            from: (0.0, 0.0),
+            rect: RECT::default(),
+            resize: None,
+        };
+        tracker.set_drag(Some(drag));
+        let contact = POINTER_FLAG_INCONTACT.0 | POINTER_FLAG_INRANGE.0;
+        let r = TouchReading {
+            x: 10.0,
+            y: 20.0,
+            screen: (110.0, 220.0),
+            pointer_flags: contact,
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker.drag_step(WM_POINTERDOWN, 6, contact, Some(&r)),
+            None
+        );
+        assert_eq!(
+            tracker.drag_step(WM_POINTERUPDATE, 5, contact, Some(&r)),
+            Some(DragStep::Follow(drag, (110.0, 220.0)))
+        );
+        assert_eq!(
+            tracker.drag_step(WM_POINTERDOWN, 5, contact, Some(&r)),
+            Some(DragStep::Release)
+        );
+        assert_eq!(tracker.drag.get(), None);
+        let started = tracker.apply(WM_POINTERDOWN, 5, contact, Some(&r), 1.0);
+        assert_eq!(started.len(), 1);
+        assert_eq!(started[0].phase, Started);
+
+        tracker.set_drag(Some(Drag {
+            pointer_id: 9,
+            ..drag
+        }));
+        assert_eq!(
+            tracker.drag_step(WM_POINTERUP, 9, POINTER_FLAG_INRANGE.0, None),
+            Some(DragStep::Stop)
+        );
+        assert_eq!(tracker.drag.get(), None);
+    }
+
+    fn posture(
+        maximum_touches: i32,
+        docked: bool,
+        rotation: Option<i32>,
+        role: i32,
+        slate_mode: i32,
+    ) -> Posture {
+        Posture {
+            maximum_touches,
+            docked,
+            rotation,
+            role,
+            convertible_slate_mode: slate_mode,
+        }
+    }
+
+    #[test]
+    fn only_a_rotatable_slate_or_a_convertible_in_slate_mode_is_a_tablet() {
+        use windows::Win32::Devices::Display::{AR_ENABLED, AR_LAPTOP, AR_NOSENSOR};
+        use windows::Win32::System::Power::{
+            PlatformRoleDesktop, PlatformRoleMobile, PlatformRoleSlate,
+        };
+        let (desktop, mobile, slate) = (
+            PlatformRoleDesktop.0,
+            PlatformRoleMobile.0,
+            PlatformRoleSlate.0,
+        );
+        let rotates = Some(AR_ENABLED.0);
+        let cases = [
+            (
+                "desktop with a mouse",
+                posture(0, false, Some(AR_NOSENSOR.0), desktop, 1),
+                false,
+            ),
+            (
+                "touch laptop",
+                posture(10, false, Some(AR_LAPTOP.0), mobile, 1),
+                false,
+            ),
+            (
+                "touch laptop, docked",
+                posture(10, true, Some(AR_LAPTOP.0), mobile, 1),
+                false,
+            ),
+            ("slate", posture(10, false, rotates, slate, 0), true),
+            ("slate, docked", posture(10, true, rotates, slate, 0), false),
+            (
+                "convertible as a laptop",
+                posture(10, false, rotates, mobile, 1),
+                false,
+            ),
+            (
+                "convertible as a tablet",
+                posture(10, false, rotates, mobile, 0),
+                true,
+            ),
+            (
+                "convertible, no rotation answer",
+                posture(10, false, None, mobile, 0),
+                true,
+            ),
+            (
+                "touch monitor on a desktop",
+                posture(10, false, rotates, desktop, 0),
+                false,
+            ),
+            (
+                "slate without touch",
+                posture(0, false, rotates, slate, 0),
+                false,
+            ),
+        ];
+        for (name, p, tablet) in cases {
+            assert_eq!(used_as_tablet(&p), tablet, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_tablet_has_only_a_coarse_pointer_whatever_the_mouse_metric_says() {
+        assert_eq!(pointer_kinds(true, 10, true), (false, true));
+        assert_eq!(pointer_kinds(false, 10, true), (true, true));
+        assert_eq!(pointer_kinds(false, 0, true), (true, false));
+        assert_eq!(pointer_kinds(false, 10, false), (false, true));
     }
 
     #[test]

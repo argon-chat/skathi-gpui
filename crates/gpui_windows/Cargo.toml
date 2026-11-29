@@ -60,6 +60,7 @@ windows = { version = "0.62.2", features = [
     "Data_Xml_Dom",
     "Devices_Haptics",
     "Devices_Input",
+    "Win32_Devices_Display",
     "UI_Notifications",
     "UI_ViewManagement",
     "Win32_Foundation",
