@@ -43,6 +43,7 @@ pub(crate) struct ActivationContext {
 #[derive(Debug)]
 struct Press {
     serial: Serial,
+    touch: bool,
     focused_surface: Option<wl_surface::WlSurface>,
 }
 
@@ -51,6 +52,8 @@ struct Press {
 pub(crate) struct SerialTracker {
     serials: HashMap<SerialKind, Serial>,
     latest_press: Option<Press>,
+    /// The latest key or pointer press, for when a touch's serial no longer counts.
+    latest_untouched_press: Option<Press>,
 }
 
 impl SerialTracker {
@@ -58,6 +61,7 @@ impl SerialTracker {
         Self {
             serials: HashMap::default(),
             latest_press: None,
+            latest_untouched_press: None,
         }
     }
 
@@ -75,17 +79,38 @@ impl SerialTracker {
     ) {
         let serial = Serial(value);
 
-        if matches!(
-            &kind,
-            SerialKind::KeyPress | SerialKind::MousePress | SerialKind::TouchDown
-        ) {
-            self.latest_press = Some(Press {
+        let touch = kind == SerialKind::TouchDown;
+        if touch || matches!(&kind, SerialKind::KeyPress | SerialKind::MousePress) {
+            let press = || Press {
                 serial,
-                focused_surface,
-            });
+                touch,
+                focused_surface: focused_surface.clone(),
+            };
+            if !touch {
+                self.latest_untouched_press = Some(press());
+            }
+            self.latest_press = Some(press());
         }
 
         self.serials.insert(kind, serial);
+    }
+
+    /// The press a request needing user interaction names. A compositor honours a touch's serial
+    /// only while that finger is down (`touch_down`), so a lifted one gives way to the latest key
+    /// or pointer press.
+    fn interaction(&self, touch_down: impl Fn(u32) -> bool) -> Option<&Press> {
+        let press = self.latest_press.as_ref()?;
+        if press.touch && !touch_down(press.serial.0) {
+            return self.latest_untouched_press.as_ref();
+        }
+        Some(press)
+    }
+
+    /// The serial for an `xdg_popup` grab: the latest press. Under GNOME Shell a touch press grabs
+    /// nothing, as Chromium does there.
+    pub fn popup_grab_serial(&self, gnome_shell: bool) -> Option<Serial> {
+        let press = self.latest_press.as_ref()?;
+        (!(press.touch && gnome_shell)).then_some(press.serial)
     }
 
     /// Returns the latest tracked serial of the provided [`SerialKind`].
@@ -101,9 +126,13 @@ impl SerialTracker {
             .map(|press| SelectionSerial(press.serial))
     }
 
-    /// Returns the latest press if a still-alive surface had focus when it arrived.
-    pub fn activation_context(&self) -> Option<ActivationContext> {
-        let press = self.latest_press.as_ref()?;
+    /// Returns the latest press still honoured (see [`Self::interaction`]) if a still-alive
+    /// surface had focus when it arrived.
+    pub fn activation_context(
+        &self,
+        touch_down: impl Fn(u32) -> bool,
+    ) -> Option<ActivationContext> {
+        let press = self.interaction(touch_down)?;
         let surface = press
             .focused_surface
             .as_ref()
@@ -173,5 +202,35 @@ mod tests {
         serial_tracker.update(SerialKind::KeyPress, 0);
 
         assert_eq!(raw_selection_serial(&serial_tracker), Some(0));
+    }
+
+    #[test]
+    fn a_touch_serial_counts_for_activation_only_while_its_finger_is_down() {
+        let mut tracker = SerialTracker::new();
+        tracker.update(SerialKind::MousePress, 10);
+        tracker.update(SerialKind::TouchDown, 20);
+        let serial = |down: bool| tracker.interaction(|s| down && s == 20).map(|p| p.serial.0);
+        assert_eq!(serial(true), Some(20));
+        assert_eq!(serial(false), Some(10), "lifted: the last mouse press");
+
+        let mut only_touch = SerialTracker::new();
+        only_touch.update(SerialKind::TouchDown, 5);
+        assert!(only_touch.interaction(|_| false).is_none());
+    }
+
+    #[test]
+    fn a_popup_grabs_with_the_latest_press_but_not_a_finger_on_gnome() {
+        let mut tracker = SerialTracker::new();
+        assert_eq!(tracker.popup_grab_serial(false), None);
+        tracker.update(SerialKind::KeyPress, 0xffff_fff0);
+        tracker.update(SerialKind::MousePress, 0x10);
+        assert_eq!(
+            tracker.popup_grab_serial(false),
+            Some(Serial(0x10)),
+            "arrival order"
+        );
+        tracker.update(SerialKind::TouchDown, 0x11);
+        assert_eq!(tracker.popup_grab_serial(false), Some(Serial(0x11)));
+        assert_eq!(tracker.popup_grab_serial(true), None);
     }
 }

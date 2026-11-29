@@ -3338,6 +3338,8 @@ pub struct TextInputConfiguration {
     pub input_mode: TextInputMode,
     /// The kind of text the field's type implies, which `input_mode` may override for the layout.
     pub input_type: TextInputMode,
+    /// The field takes more than one line of text.
+    pub multiline: bool,
 }
 
 /// The kind of text a field expects: HTML's `inputmode` values, plus password entry.

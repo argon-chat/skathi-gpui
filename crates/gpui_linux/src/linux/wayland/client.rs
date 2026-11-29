@@ -196,8 +196,18 @@ fn set_ime_cursor_rectangle_after_done(
     }
 }
 
-/// The text-input-v3 content type for a field: its `inputmode` picks the purpose over its type's,
-/// as on the other platforms. `inputmode="none"` says the page brings its own on-screen input.
+fn gnome_shell() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktops| {
+        desktops
+            .split(':')
+            .any(|desktop| desktop.eq_ignore_ascii_case("GNOME"))
+    })
+}
+
+/// The text-input-v3 content type for a field. `input_mode` (the field's `inputmode`, or its type's
+/// when it has none) picks the purpose; `inputmode="none"` keeps the type's and says the page
+/// brings its own on-screen input. With version 2 the preedit is drawn in place, which gpui does:
+/// without the hint GNOME shows it in the input method's own popup and sends none.
 fn content_type(
     configuration: &TextInputConfiguration,
     version: u32,
@@ -206,18 +216,18 @@ fn content_type(
     let password =
         configuration.input_type == Mode::Password || configuration.input_mode == Mode::Password;
     let kind = match configuration.input_mode {
-        Mode::Text | Mode::None => configuration.input_type,
+        Mode::None => configuration.input_type,
         mode => mode,
     };
     let purpose = match kind {
-        Mode::Text | Mode::None | Mode::Search => ContentPurpose::Normal,
-        Mode::Decimal => ContentPurpose::Number,
         Mode::Numeric if password => ContentPurpose::Pin,
+        _ if password => ContentPurpose::Password,
+        Mode::Text | Mode::None | Mode::Search | Mode::Password => ContentPurpose::Normal,
+        Mode::Decimal => ContentPurpose::Number,
         Mode::Numeric => ContentPurpose::Digits,
         Mode::Tel => ContentPurpose::Phone,
         Mode::Email => ContentPurpose::Email,
         Mode::Url => ContentPurpose::Url,
-        Mode::Password => ContentPurpose::Password,
     };
     let mut hint = ContentHint::empty();
     if password {
@@ -229,17 +239,47 @@ fn content_type(
         if configuration.autocorrect {
             hint |= ContentHint::Spellcheck;
         }
-        hint |= match configuration.autocapitalize {
-            Autocapitalize::None => ContentHint::empty(),
-            Autocapitalize::Sentences => ContentHint::AutoCapitalization,
-            Autocapitalize::Words => ContentHint::Titlecase,
-            Autocapitalize::Characters => ContentHint::Uppercase,
-        };
+        // HTML: autocapitalize does not apply to url, email and password fields.
+        if !matches!(configuration.input_type, Mode::Url | Mode::Email) {
+            hint |= match configuration.autocapitalize {
+                Autocapitalize::None => ContentHint::empty(),
+                Autocapitalize::Sentences => ContentHint::AutoCapitalization,
+                Autocapitalize::Words => ContentHint::Titlecase,
+                Autocapitalize::Characters => ContentHint::Uppercase,
+            };
+        }
     }
-    if version >= 2 && configuration.input_mode == Mode::None {
-        hint |= ContentHint::OnScreenInputProvided;
+    if configuration.multiline {
+        hint |= ContentHint::Multiline;
+    }
+    if version >= 2 {
+        hint |= ContentHint::PreeditShown;
+        if configuration.input_mode == Mode::None {
+            hint |= ContentHint::OnScreenInputProvided;
+        }
     }
     (hint, purpose)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelRequest {
+    Show,
+    Hide,
+    /// Enable text input again: what a version 1 compositor raises its keyboard on (GNOME, on a
+    /// second enable while focused, as Chromium does for every show).
+    Enable,
+    Nothing,
+}
+
+/// How to ask a text-input-v3 `version` compositor for the on-screen keyboard (`show`) or to put
+/// it away. Version 1 has no request for a hide, and an enable would reset a composition.
+fn panel_request(version: u32, show: bool, composing: bool) -> PanelRequest {
+    match (version >= 2, show) {
+        (true, true) => PanelRequest::Show,
+        (true, false) => PanelRequest::Hide,
+        (false, true) if !composing => PanelRequest::Enable,
+        (false, _) => PanelRequest::Nothing,
+    }
 }
 
 /// Pacing for retry ticks: a fixed 60Hz interval. Retries only occur for throttled or
@@ -423,8 +463,7 @@ pub(crate) struct WaylandClientState {
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     active_pinch: Option<(ObjectId, crate::linux::pinch::PinchMotion)>,
     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
-    wl_touch: Option<wayland_client::protocol::wl_touch::WlTouch>,
-    touches: touch::Touches<ObjectId>,
+    touch: touch::SeatTouch<wayland_client::protocol::wl_touch::WlTouch, ObjectId>,
     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
     _tablet_seat:
         Option<wayland_protocols::wp::tablet::zv2::client::zwp_tablet_seat_v2::ZwpTabletSeatV2>,
@@ -435,6 +474,7 @@ pub(crate) struct WaylandClientState {
     pre_edit_text: Option<String>,
     ime_pre_edit: Option<String>,
     composing: bool,
+    panel_requested: bool,
     last_ime_cursor_rectangle: Option<ImeCursorRectangle>,
     // Surface to Window mapping
     windows: HashMap<ObjectId, WaylandWindowStatePtr>,
@@ -467,6 +507,8 @@ pub(crate) struct WaylandClientState {
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    /// The surface `zwp_text_input_v3` last entered.
+    text_input_window: Option<WaylandWindowStatePtr>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
@@ -806,11 +848,7 @@ impl WaylandClientStatePtr {
     }
 
     pub fn activation_context(&self) -> Option<ActivationContext> {
-        self.0
-            .upgrade()?
-            .borrow()
-            .serial_tracker
-            .activation_context()
+        self.0.upgrade()?.borrow().activation_context()
     }
 
     pub fn start_external_drag(
@@ -940,14 +978,14 @@ impl WaylandClientStatePtr {
 
         text_input.enable();
         let mut cursor_rectangle = None;
-        let configuration = state
-            .keyboard_focused_window
+        let window = state.ime_window();
+        let configuration = window
             .as_ref()
             .map(|window| window.text_input_configuration())
             .unwrap_or_default();
         let (hint, purpose) = content_type(&configuration, text_input.version());
         text_input.set_content_type(hint, purpose);
-        if let Some(window) = state.keyboard_focused_window.clone() {
+        if let Some(window) = window {
             drop(state);
             if let Some(area) = window.get_ime_area() {
                 let area = ImeCursorRectangle::from(area);
@@ -961,9 +999,9 @@ impl WaylandClientStatePtr {
         state.text_input = Some(text_input);
     }
 
-    /// Enables text input again for a focused field of another kind, so the input method takes its
-    /// content type, which text-input-v3 applies only with an enable. Not while composing, which
-    /// an enable would reset. Returns whether it did.
+    /// Enables text input again for a newly focused field, so the input method takes its content
+    /// type, which text-input-v3 applies only with an enable. Not while composing, which an enable
+    /// would reset. Returns whether it did.
     pub fn reenable_ime(&self) -> bool {
         if self.get_client().borrow().composing {
             return false;
@@ -972,25 +1010,58 @@ impl WaylandClientStatePtr {
         true
     }
 
-    /// Asks for the on-screen keyboard (`show`) or puts it away. text-input-v3 before version 2
-    /// has no request for it: a compositor raises its keyboard when text input is enabled, so a
-    /// show enables it again (unless that just happened) and a hide does nothing.
-    pub fn input_panel(&self, show: bool, enabled_now: bool) {
+    /// Asks for the on-screen keyboard (`show`) or puts it away.
+    pub fn input_panel(&self, show: bool) {
         let client = self.get_client();
-        let state = client.borrow();
+        let mut state = client.borrow_mut();
         let Some(text_input) = state.text_input.clone() else {
             return;
         };
-        if text_input.version() >= 2 {
-            if show {
+        state.panel_requested = show;
+        match panel_request(text_input.version(), show, state.composing) {
+            PanelRequest::Show => {
                 text_input.show_input_panel();
-            } else {
-                text_input.hide_input_panel();
+                text_input.commit();
             }
-            text_input.commit();
-        } else if show && !enabled_now && !state.composing {
-            drop(state);
-            self.enable_ime();
+            PanelRequest::Hide => {
+                text_input.hide_input_panel();
+                text_input.commit();
+            }
+            PanelRequest::Enable => {
+                drop(state);
+                self.enable_ime();
+            }
+            PanelRequest::Nothing => {}
+        }
+    }
+
+    /// The on-screen keyboard was asked for and not put away since.
+    pub fn panel_requested(&self) -> bool {
+        self.get_client().borrow().panel_requested
+    }
+
+    pub fn text_input_version(&self) -> u32 {
+        let client = self.get_client();
+        let state = client.borrow();
+        state.text_input.as_ref().map_or(0, |t| t.version())
+    }
+
+    /// Runs `f` on the event loop at `deadline`.
+    pub fn call_at(&self, deadline: Instant, f: impl FnOnce() + 'static) {
+        let client = self.get_client();
+        let state = client.borrow();
+        let mut f = Some(f);
+        if let Err(err) =
+            state
+                .loop_handle
+                .insert_source(Timer::from_deadline(deadline), move |_, _, _| {
+                    if let Some(f) = f.take() {
+                        f();
+                    }
+                    TimeoutAction::Drop
+                })
+        {
+            log::error!("Failed to schedule a text input update: {err}");
         }
     }
 
@@ -999,6 +1070,7 @@ impl WaylandClientStatePtr {
         let mut state = client.borrow_mut();
         state.ime_enabled = Some(false);
         state.composing = false;
+        state.panel_requested = false;
         if let Some(text_input) = &state.text_input {
             text_input.disable();
             text_input.commit();
@@ -1075,6 +1147,11 @@ impl WaylandClientStatePtr {
         {
             state.keyboard_focused_window = Some(window);
         }
+        if let Some(window) = state.text_input_window.take()
+            && !window.ptr_eq(&closed_window)
+        {
+            state.text_input_window = Some(window);
+        }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
         {
@@ -1084,6 +1161,27 @@ impl WaylandClientStatePtr {
 }
 
 impl WaylandClientState {
+    fn activation_context(&self) -> Option<ActivationContext> {
+        let touches = &self.touch.touches;
+        self.serial_tracker
+            .activation_context(|serial| touches.is_down(serial))
+    }
+
+    /// The window text input goes to: the keyboard's, or on a seat without a keyboard the one
+    /// text input entered.
+    fn ime_window(&self) -> Option<WaylandWindowStatePtr> {
+        self.keyboard_focused_window
+            .clone()
+            .or_else(|| self.text_input_window.clone())
+    }
+
+    /// The keyboard's window, or on a seat without a keyboard the activated toplevel.
+    fn focused_window(&self) -> Option<&WaylandWindowStatePtr> {
+        self.keyboard_focused_window
+            .as_ref()
+            .or_else(|| self.windows.values().find(|window| window.is_active()))
+    }
+
     fn hide_cursor_until_mouse_moves(&mut self) {
         if self.cursor_hidden_window.is_some() {
             return;
@@ -1161,7 +1259,7 @@ impl Drop for WaylandConnection {
         if let Some(wl_pointer) = &state.wl_pointer {
             wl_pointer.release();
         }
-        if let Some(wl_touch) = state.wl_touch.take()
+        if let (Some(wl_touch), _) = state.touch.lose()
             && wl_touch.version() >= 3
         {
             wl_touch.release();
@@ -1336,8 +1434,7 @@ impl WaylandConnection {
             wl_seat: seat,
             wl_pointer: None,
             wl_keyboard: None,
-            wl_touch: None,
-            touches: touch::Touches::default(),
+            touch: touch::SeatTouch::default(),
             pinch_gesture: None,
             active_pinch: None,
             cursor_shape_device: None,
@@ -1349,6 +1446,7 @@ impl WaylandConnection {
             pre_edit_text: None,
             ime_pre_edit: None,
             composing: false,
+            panel_requested: false,
             last_ime_cursor_rectangle: None,
             outputs: HashMap::default(),
             in_progress_outputs,
@@ -1399,6 +1497,7 @@ impl WaylandConnection {
             button_pressed: None,
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            text_input_window: None,
             pressed_keys: Default::default(),
             loop_handle: handle.clone(),
             enter_token: None,
@@ -1601,13 +1700,8 @@ impl WaylandConnection {
                 // immediately dismisses the popup, so use the most recent press serial, or no
                 // grab before any press.
                 let popup_grab = options.grab.then(|| {
-                    let serial = state
-                        .serial_tracker
-                        .get(SerialKind::MousePress)
-                        .as_raw()
-                        .max(state.serial_tracker.get(SerialKind::KeyPress).as_raw())
-                        .max(state.serial_tracker.get(SerialKind::TouchDown).as_raw());
-                    (serial != 0).then(|| (serial, state.wl_seat.clone()))
+                    let serial = state.serial_tracker.popup_grab_serial(gnome_shell())?;
+                    Some((serial.as_raw(), state.wl_seat.clone()))
                 });
                 (Some(parent), popup_grab.flatten())
             }
@@ -1697,10 +1791,9 @@ impl WaylandConnection {
 
     pub(crate) fn open_uri(&self, uri: &str) {
         let state = self.0.borrow();
-        if let (Some(activation), Some(context)) = (
-            state.globals.activation.clone(),
-            state.serial_tracker.activation_context(),
-        ) {
+        if let (Some(activation), Some(context)) =
+            (state.globals.activation.clone(), state.activation_context())
+        {
             let token = activation
                 .get_activation_token(&state.globals.qh, PendingActivation::Uri(uri.to_string()));
             token.set_serial(context.serial.as_raw(), &state.wl_seat);
@@ -1714,10 +1807,9 @@ impl WaylandConnection {
 
     pub(crate) fn reveal_path(&self, path: PathBuf) {
         let state = self.0.borrow();
-        if let (Some(activation), Some(context)) = (
-            state.globals.activation.clone(),
-            state.serial_tracker.activation_context(),
-        ) {
+        if let (Some(activation), Some(context)) =
+            (state.globals.activation.clone(), state.activation_context())
+        {
             let token =
                 activation.get_activation_token(&state.globals.qh, PendingActivation::Path(path));
             token.set_serial(context.serial.as_raw(), &state.wl_seat);
@@ -1790,9 +1882,8 @@ impl WaylandConnection {
 
     pub(crate) fn active_window(&self) -> Option<AnyWindowHandle> {
         self.0
-            .borrow_mut()
-            .keyboard_focused_window
-            .as_ref()
+            .borrow()
+            .focused_window()
             .map(|window| window.handle())
     }
 
@@ -1816,7 +1907,7 @@ impl WaylandConnection {
         }
 
         let client_state = self.0.borrow();
-        let active_window = client_state.keyboard_focused_window.as_ref();
+        let active_window = client_state.focused_window();
         inner(active_window.map(|aw| aw.surface()))
     }
 }
@@ -1914,8 +2005,20 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                     if let Some(wl_keyboard) = state.wl_keyboard.take() {
                         wl_keyboard.release();
                     }
+                    let seat = state.wl_seat.clone();
+                    let cancels = touch::set_capability(&mut state, &seat, qh, None);
+                    if let Some(text_input) = state.text_input.take() {
+                        text_input.destroy();
+                        state.ime_pre_edit = None;
+                        state.composing = false;
+                        state.ime_enabled = None;
+                        state.panel_requested = false;
+                        state.text_input_window = None;
+                    }
                     state.wl_seat.release();
                     state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    drop(state);
+                    this.deliver_touches(cancels);
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -2242,7 +2345,7 @@ impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, PendingActivation>
 
 impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
     fn event(
-        state: &mut Self,
+        this: &mut Self,
         seat: &wl_seat::WlSeat,
         event: wl_seat::Event,
         _: &(),
@@ -2253,22 +2356,18 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
             capabilities: WEnum::Value(capabilities),
         } = event
         {
-            let client = state.get_client();
+            let client = this.get_client();
             let mut state = client.borrow_mut();
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
-                let keyboard = seat.get_keyboard(qh, ());
-
-                if let Some(text_input) = state.text_input.take() {
-                    text_input.destroy();
-                    state.ime_pre_edit = None;
-                    state.composing = false;
-                }
-
+            // Per seat, not per keyboard: an on-screen keyboard serves a seat with touch only.
+            if state.text_input.is_none() {
                 state.text_input = state
                     .globals
                     .text_input_manager
                     .as_ref()
                     .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
+            }
+            if capabilities.contains(wl_seat::Capability::Keyboard) {
+                let keyboard = seat.get_keyboard(qh, ());
 
                 if let Some(wl_keyboard) = &state.wl_keyboard {
                     wl_keyboard.release();
@@ -2305,12 +2404,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                 &mut state,
                 seat,
                 qh,
-                capabilities.contains(wl_seat::Capability::Touch),
+                Some(capabilities.contains(wl_seat::Capability::Touch)),
             );
             drop(state);
-            for (window, event) in cancels {
-                window.handle_touch(event);
-            }
+            this.deliver_touches(cancels);
         }
     }
 }
@@ -2608,17 +2705,19 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
         let client = this.get_client();
         let mut state = client.borrow_mut();
         match event {
-            zwp_text_input_v3::Event::Enter { .. } => {
+            zwp_text_input_v3::Event::Enter { surface } => {
+                state.text_input_window = get_window(&mut state, &surface.id());
                 drop(state);
                 this.enable_ime();
             }
             zwp_text_input_v3::Event::Leave { .. } => {
+                state.text_input_window = None;
                 drop(state);
                 this.disable_ime();
             }
             zwp_text_input_v3::Event::CommitString { text } => {
                 state.composing = false;
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let Some(window) = state.ime_window() else {
                     return;
                 };
 
@@ -2649,7 +2748,7 @@ impl Dispatch<zwp_text_input_v3::ZwpTextInputV3, ()> for WaylandClientStatePtr {
             zwp_text_input_v3::Event::Done { serial } => {
                 let last_serial = state.serial_tracker.get(SerialKind::InputMethod);
                 state.serial_tracker.update(SerialKind::InputMethod, serial);
-                let Some(window) = state.keyboard_focused_window.clone() else {
+                let Some(window) = state.ime_window() else {
                     return;
                 };
 
@@ -3643,28 +3742,66 @@ mod tests {
             ..Default::default()
         };
         use TextInputMode::*;
-        let (hint, purpose) = content_type(&field(Email, Text), 2);
-        assert_eq!(purpose, ContentPurpose::Email);
+        let (hint, purpose) = content_type(&field(Text, Text), 1);
+        assert_eq!(purpose, ContentPurpose::Normal);
         assert_eq!(
             hint,
             ContentHint::Completion | ContentHint::Spellcheck | ContentHint::AutoCapitalization
         );
         assert_eq!(
-            content_type(&TextInputConfiguration::default(), 2),
+            content_type(&TextInputConfiguration::default(), 1),
             (ContentHint::empty(), ContentPurpose::Normal),
             "a field asking for nothing gets what text input had before"
         );
-        assert_eq!(content_type(&field(Email, Tel), 2).1, ContentPurpose::Phone);
+
+        let (hint, purpose) = content_type(&field(Email, Email), 1);
+        assert_eq!(purpose, ContentPurpose::Email);
+        assert!(
+            !hint.contains(ContentHint::AutoCapitalization),
+            "HTML: no autocapitalize in an email field"
+        );
         assert_eq!(
-            content_type(&field(Text, Decimal), 2).1,
+            content_type(&field(Email, Text), 1).1,
+            ContentPurpose::Normal,
+            "an explicit inputmode=text wins over the type"
+        );
+        assert_eq!(content_type(&field(Email, Tel), 1).1, ContentPurpose::Phone);
+        assert_eq!(
+            content_type(&field(Text, Decimal), 1).1,
             ContentPurpose::Number
         );
+        assert_eq!(content_type(&field(Url, None), 1).1, ContentPurpose::Url);
 
-        let (hint, purpose) = content_type(&field(Password, Numeric), 2);
+        let (hint, purpose) = content_type(&field(Password, Numeric), 1);
         assert_eq!(purpose, ContentPurpose::Pin);
         assert_eq!(hint, ContentHint::HiddenText | ContentHint::SensitiveData);
+        assert_eq!(
+            content_type(&field(Password, Text), 1).1,
+            ContentPurpose::Password
+        );
 
-        let own_keyboard = field(Text, None);
+        let textarea = TextInputConfiguration {
+            multiline: true,
+            ..Default::default()
+        };
+        assert_eq!(content_type(&textarea, 1).0, ContentHint::Multiline);
+    }
+
+    #[test]
+    fn version_2_shows_the_preedit_in_place_and_hears_inputmode_none() {
+        use TextInputMode::*;
+        let plain = TextInputConfiguration::default();
+        assert_eq!(content_type(&plain, 2).0, ContentHint::PreeditShown);
+        assert!(
+            !content_type(&plain, 1)
+                .0
+                .contains(ContentHint::PreeditShown)
+        );
+
+        let own_keyboard = TextInputConfiguration {
+            input_mode: None,
+            ..Default::default()
+        };
         assert!(
             content_type(&own_keyboard, 2)
                 .0
@@ -3675,6 +3812,21 @@ mod tests {
                 .0
                 .contains(ContentHint::OnScreenInputProvided)
         );
+    }
+
+    #[test]
+    fn a_show_is_a_request_on_version_2_and_an_enable_on_version_1() {
+        use PanelRequest::*;
+        assert_eq!(panel_request(2, true, false), Show);
+        assert_eq!(panel_request(2, false, false), Hide);
+        assert_eq!(panel_request(2, true, true), Show, "no reset involved");
+        assert_eq!(panel_request(1, true, false), Enable);
+        assert_eq!(
+            panel_request(1, true, true),
+            Nothing,
+            "an enable would reset the composition"
+        );
+        assert_eq!(panel_request(1, false, false), Nothing);
     }
 
     #[derive(Clone)]

@@ -4,8 +4,10 @@ use std::{
     ptr::NonNull,
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
+
+use smallvec::SmallVec;
 
 use calloop::ping::Ping;
 use collections::{FxHashMap, HashMap};
@@ -46,6 +48,59 @@ use gpui::{
     px, size,
 };
 use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+
+/// How long text input stays enabled after focus leaves editable content while the on-screen
+/// keyboard is up, so focus passing through a button does not drop and raise it again. Chromium's
+/// spacing between show and hide calls on Windows, as gpui_windows uses.
+const KEYBOARD_LINGER: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ImeStep {
+    Enable,
+    /// Enable again, for another field or one focused anew.
+    Reenable,
+    Disable,
+    /// Show (`true`) or hide the on-screen keyboard.
+    Panel(bool),
+    /// Keep text input enabled until then, and look again.
+    Linger(Instant),
+}
+
+struct ImeInputs {
+    /// The focused element takes text.
+    wanted: bool,
+    enabled: Option<bool>,
+    /// The focused field's configuration changed since the last enable.
+    reconfigured: bool,
+    soft_keyboard: Option<bool>,
+    /// The on-screen keyboard was asked for and not put away.
+    panel_up: bool,
+    linger_until: Option<Instant>,
+    now: Instant,
+}
+
+fn ime_plan(i: ImeInputs) -> SmallVec<[ImeStep; 2]> {
+    let mut steps = SmallVec::new();
+    if i.wanted {
+        if i.enabled != Some(true) {
+            steps.push(ImeStep::Enable);
+        } else if i.reconfigured || i.linger_until.is_some() {
+            steps.push(ImeStep::Reenable);
+        }
+        if let Some(show) = i.soft_keyboard {
+            steps.push(ImeStep::Panel(show));
+        }
+    } else if i.enabled == Some(true) && i.panel_up {
+        match i.linger_until {
+            Some(until) if i.now >= until => steps.push(ImeStep::Disable),
+            Some(until) => steps.push(ImeStep::Linger(until)),
+            None => steps.push(ImeStep::Linger(i.now + KEYBOARD_LINGER)),
+        }
+    } else if i.enabled != Some(false) {
+        steps.push(ImeStep::Disable);
+    }
+    steps
+}
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -151,6 +206,10 @@ pub struct WaylandWindowState {
     text_input_reconfigured: bool,
     /// A show (`true`) or hide of the on-screen keyboard, sent after the frame that asked.
     soft_keyboard: Option<bool>,
+    ime_linger_until: Option<Instant>,
+    /// `active` is either: a seat without a keyboard never enters one.
+    keyboard_focused: bool,
+    toplevel_activated: bool,
     /// Touch ends the window could not take (blocked by a modal, or inside its own dispatch),
     /// replayed as cancels before the next touch it takes.
     undelivered_touches: Vec<TouchEvent>,
@@ -672,6 +731,9 @@ impl WaylandWindowState {
             text_input_configuration: TextInputConfiguration::default(),
             text_input_reconfigured: false,
             soft_keyboard: None,
+            ime_linger_until: None,
+            keyboard_focused: false,
+            toplevel_activated: false,
             undelivered_touches: Vec::new(),
         })
     }
@@ -1100,13 +1162,12 @@ impl WaylandWindowStatePtr {
 
     fn update_ime_enabled(&self) {
         let mut state = self.state.borrow_mut();
-        let reconfigured = std::mem::take(&mut state.text_input_reconfigured);
         let soft_keyboard = state.soft_keyboard.take();
         if !state.active {
             return;
         }
         let client = state.client.clone();
-        let ime_enabled = if let Some(mut input_handler) = state.input_handler.take() {
+        let wanted = if let Some(mut input_handler) = state.input_handler.take() {
             drop(state);
             let accepts_text_input = input_handler.query_accepts_text_input();
             self.state.borrow_mut().input_handler = Some(input_handler);
@@ -1115,19 +1176,44 @@ impl WaylandWindowStatePtr {
             drop(state);
             false
         };
-        let mut enabled_now = false;
-        if Some(ime_enabled) != client.ime_enabled() {
-            if ime_enabled {
-                client.enable_ime();
-                enabled_now = true;
-            } else {
-                client.disable_ime();
+        let mut state = self.state.borrow_mut();
+        let plan = ime_plan(ImeInputs {
+            wanted,
+            enabled: client.ime_enabled(),
+            reconfigured: state.text_input_reconfigured,
+            soft_keyboard,
+            panel_up: client.panel_requested(),
+            linger_until: state.ime_linger_until,
+            now: Instant::now(),
+        });
+        let lingering = state.ime_linger_until.take();
+        drop(state);
+        let mut committed = false;
+        for step in plan {
+            match step {
+                ImeStep::Enable => {
+                    client.enable_ime();
+                    committed = true;
+                }
+                ImeStep::Reenable => committed = client.reenable_ime(),
+                ImeStep::Disable => client.disable_ime(),
+                ImeStep::Panel(show) => client.input_panel(show),
+                ImeStep::Linger(deadline) => {
+                    self.state.borrow_mut().ime_linger_until = Some(deadline);
+                    if lingering.is_none() {
+                        let window = self.clone();
+                        client.call_at(deadline, move || window.update_ime_enabled());
+                    }
+                }
             }
-        } else if ime_enabled && reconfigured {
-            enabled_now = client.reenable_ime();
         }
-        if ime_enabled && let Some(show) = soft_keyboard {
-            client.input_panel(show, enabled_now);
+        if committed {
+            self.state.borrow_mut().text_input_reconfigured = false;
+            // Version 2 applies the cursor rectangle with the next surface commit, which an idle
+            // window would not make: the frame that drew it has already been presented.
+            if client.text_input_version() >= 2 {
+                self.request_redraw();
+            }
         }
     }
 
@@ -1298,10 +1384,12 @@ impl WaylandWindowStatePtr {
                 let mut fullscreen = false;
                 let mut maximized = false;
                 let mut resizing = false;
+                let mut activated = false;
                 let mut visibility = WindowVisibility::Visible;
 
                 for state in states {
                     match state {
+                        xdg_toplevel::State::Activated => activated = true,
                         xdg_toplevel::State::Maximized => {
                             maximized = true;
                         }
@@ -1357,6 +1445,8 @@ impl WaylandWindowStatePtr {
                     visibility,
                     tiling,
                 });
+                drop(state);
+                self.set_activation(None, Some(activated));
 
                 false
             }
@@ -1729,8 +1819,28 @@ impl WaylandWindowStatePtr {
         self.state.borrow().text_input_configuration.clone()
     }
 
+    pub fn is_active(&self) -> bool {
+        self.state.borrow().active
+    }
+
     pub fn set_focused(&self, focus: bool) {
-        self.state.borrow_mut().active = focus;
+        self.set_activation(Some(focus), None);
+    }
+
+    fn set_activation(&self, keyboard: Option<bool>, toplevel: Option<bool>) {
+        let mut state = self.state.borrow_mut();
+        if let Some(keyboard) = keyboard {
+            state.keyboard_focused = keyboard;
+        }
+        if let Some(toplevel) = toplevel {
+            state.toplevel_activated = toplevel;
+        }
+        let focus = state.keyboard_focused || state.toplevel_activated;
+        if state.active == focus {
+            return;
+        }
+        state.active = focus;
+        drop(state);
         let callback = self.callbacks.borrow_mut().active_status_change.take();
         if let Some(mut fun) = callback {
             fun(focus);
@@ -2362,10 +2472,15 @@ impl PlatformWindow for WaylandWindow {
 
     fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
         let mut state = self.borrow_mut();
-        if state.text_input_configuration != configuration {
-            state.text_input_configuration = configuration;
+        // text-input-v3 has no enter key hint, so a new one is nothing to send.
+        let sent = |c: &TextInputConfiguration| TextInputConfiguration {
+            input_action: Default::default(),
+            ..c.clone()
+        };
+        if sent(&state.text_input_configuration) != sent(&configuration) {
             state.text_input_reconfigured = true;
         }
+        state.text_input_configuration = configuration;
     }
 
     fn show_soft_keyboard(&self) {
@@ -2851,4 +2966,62 @@ fn inset_by_tiling(mut bounds: Bounds<Pixels>, inset: Pixels, tiling: Tiling) ->
     }
 
     bounds
+}
+
+#[cfg(test)]
+mod ime_plan_tests {
+    use super::*;
+
+    fn plan(
+        wanted: bool,
+        enabled: Option<bool>,
+        soft_keyboard: Option<bool>,
+        panel_up: bool,
+        linger_until: Option<Instant>,
+        now: Instant,
+    ) -> Vec<ImeStep> {
+        ime_plan(ImeInputs {
+            wanted,
+            enabled,
+            reconfigured: false,
+            soft_keyboard,
+            panel_up,
+            linger_until,
+            now,
+        })
+        .into_vec()
+    }
+
+    #[test]
+    fn a_tap_that_focuses_a_field_enables_then_asks_for_the_keyboard() {
+        let now = Instant::now();
+        assert_eq!(
+            plan(true, None, Some(true), false, None, now),
+            [ImeStep::Enable, ImeStep::Panel(true)]
+        );
+    }
+
+    #[test]
+    fn leaving_a_field_with_the_keyboard_up_waits_before_disabling() {
+        let now = Instant::now();
+        let until = now + KEYBOARD_LINGER;
+        assert_eq!(
+            plan(false, Some(true), None, true, None, now),
+            [ImeStep::Linger(until)]
+        );
+        assert_eq!(
+            plan(true, Some(true), Some(true), true, Some(until), now),
+            [ImeStep::Reenable, ImeStep::Panel(true)],
+            "a field focused meanwhile keeps it"
+        );
+        assert_eq!(
+            plan(false, Some(true), None, true, Some(until), until),
+            [ImeStep::Disable]
+        );
+        assert_eq!(
+            plan(false, Some(true), None, false, None, now),
+            [ImeStep::Disable],
+            "no keyboard up, nothing to wait for"
+        );
+    }
 }

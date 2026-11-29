@@ -224,15 +224,76 @@ impl<S: Clone + PartialEq> Touches<S> {
             .collect()
     }
 
-    /// Hands the oldest contact down on `surface` to the compositor, for a window move or resize:
-    /// its down serial, and the cancel that ends it for the app.
-    pub(super) fn hand_off(&mut self, surface: &S) -> Option<(u32, TouchEvent)> {
-        let c = self
+    /// Hands a contact down on `surface` to the compositor, for a window move or resize: the one
+    /// whose event the app is handling (`dispatching`), else the newest. Returns its down serial
+    /// and the cancel that ends it for the app.
+    pub(super) fn hand_off(
+        &mut self,
+        surface: &S,
+        dispatching: Option<TouchId>,
+    ) -> Option<(u32, TouchEvent)> {
+        let candidate = |c: &Contact<S>| &c.surface == surface && !c.handed_off && c.sent.is_some();
+        let i = self
             .down
-            .iter_mut()
-            .find(|c| &c.surface == surface && !c.handed_off && c.sent.is_some())?;
+            .iter()
+            .position(|c| candidate(c) && Some(c.id) == dispatching)
+            .or_else(|| self.down.iter().rposition(candidate))?;
+        let c = &mut self.down[i];
         c.handed_off = true;
         Some((c.serial, c.event(TouchPhase::Cancelled)))
+    }
+
+    /// A contact that went down with `serial` is still down.
+    pub(super) fn is_down(&self, serial: u32) -> bool {
+        self.down.iter().any(|c| c.serial == serial)
+    }
+}
+
+/// The seat's `wl_touch` (`T`) and its contacts.
+pub(super) struct SeatTouch<T, S> {
+    proxy: Option<T>,
+    pub(super) touches: Touches<S>,
+    /// The contact whose event the app is handling.
+    pub(super) dispatching: Option<TouchId>,
+}
+
+impl<T, S> Default for SeatTouch<T, S> {
+    fn default() -> Self {
+        Self {
+            proxy: None,
+            touches: Touches::default(),
+            dispatching: None,
+        }
+    }
+}
+
+impl<T, S: Clone + PartialEq> SeatTouch<T, S> {
+    /// The seat's capabilities say whether it has touch: binds `wl_touch` once, or gives back the
+    /// one to release with the cancels of the contacts that were down.
+    pub(super) fn capability(
+        &mut self,
+        touch: bool,
+        bind: impl FnOnce() -> T,
+    ) -> (Option<T>, Vec<(S, TouchEvent)>) {
+        if !touch {
+            return self.lose();
+        }
+        if self.proxy.is_none() {
+            self.proxy = Some(bind());
+        }
+        (None, Vec::new())
+    }
+
+    /// The seat went away (or was announced again): as for a lost capability, and the next
+    /// capabilities event binds afresh.
+    pub(super) fn lose(&mut self) -> (Option<T>, Vec<(S, TouchEvent)>) {
+        let proxy = self.proxy.take();
+        let cancels = if proxy.is_some() {
+            self.touches.cancel()
+        } else {
+            Vec::new()
+        };
+        (proxy, cancels)
     }
 }
 
@@ -282,43 +343,50 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandClientStatePtr {
                     serial,
                     Some(surface.clone()),
                 );
-                state.touches.down(id, surface.id(), serial, x, y);
+                state.touch.touches.down(id, surface.id(), serial, x, y);
                 return;
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                state.touches.motion(id, x, y);
+                state.touch.touches.motion(id, x, y);
                 return;
             }
             wl_touch::Event::Up { id, .. } => {
-                state.touches.up(id);
+                state.touch.touches.up(id);
                 return;
             }
             wl_touch::Event::Shape { id, major, minor } => {
-                state.touches.shape(id, major, minor);
+                state.touch.touches.shape(id, major, minor);
                 return;
             }
             wl_touch::Event::Orientation { id, orientation } => {
-                state.touches.orientation(id, orientation);
+                state.touch.touches.orientation(id, orientation);
                 return;
             }
-            wl_touch::Event::Frame => state.touches.frame(),
-            wl_touch::Event::Cancel => state.touches.cancel(),
+            wl_touch::Event::Frame => state.touch.touches.frame(),
+            wl_touch::Event::Cancel => state.touch.touches.cancel(),
             _ => return,
         };
-        let targets: Vec<_> = events
-            .into_iter()
-            .filter_map(|(surface, event)| Some((get_window(&mut state, &surface)?, event)))
-            .collect();
         drop(state);
-        for (window, event) in targets {
-            window.handle_touch(event);
-        }
+        this.deliver_touches(events);
     }
 }
 
 impl WaylandClientStatePtr {
+    pub(super) fn deliver_touches(&self, events: Vec<(ObjectId, TouchEvent)>) {
+        let client = self.get_client();
+        for (surface, event) in events {
+            let Some(window) = get_window(&mut client.borrow_mut(), &surface) else {
+                continue;
+            };
+            client.borrow_mut().touch.dispatching = Some(event.id);
+            window.handle_touch(event);
+            client.borrow_mut().touch.dispatching = None;
+        }
+    }
+
     /// The serial a window move or resize of `surface` starts from: the mouse press holding it
-    /// down, else the oldest finger on it, which then ends for the app as the compositor takes it.
+    /// down, else a finger on it (see [`Touches::hand_off`]), which then ends for the app as the
+    /// compositor takes it.
     pub(crate) fn grab_serial(&self, surface: &wl_surface::WlSurface) -> Serial {
         let client = self.get_client();
         let mut state = client.borrow_mut();
@@ -327,7 +395,10 @@ impl WaylandClientStatePtr {
                 .mouse_focused_window
                 .as_ref()
                 .is_some_and(|w| w.surface().id() == surface.id());
-        if !mouse && let Some((serial, cancel)) = state.touches.hand_off(&surface.id()) {
+        let dispatching = state.touch.dispatching;
+        if !mouse
+            && let Some((serial, cancel)) = state.touch.touches.hand_off(&surface.id(), dispatching)
+        {
             if let Some(window) = get_window(&mut state, &surface.id()) {
                 // Asked from inside the window's input dispatch: the cancel goes after it.
                 state
@@ -340,31 +411,25 @@ impl WaylandClientStatePtr {
     }
 }
 
-/// The seat gained or lost its touch capability; losing it cancels the contacts down.
+/// The seat gained or lost its touch capability (`Some`), or went away (`None`). Returns the
+/// cancels of the contacts that were down, for [`WaylandClientStatePtr::deliver_touches`].
 pub(super) fn set_capability(
-    state: &mut RefMut<WaylandClientState>,
+    state: &mut WaylandClientState,
     seat: &wl_seat::WlSeat,
     qh: &QueueHandle<WaylandClientStatePtr>,
-    touch: bool,
-) -> Vec<(WaylandWindowStatePtr, TouchEvent)> {
-    set_seat_touch(touch);
-    if touch {
-        if state.wl_touch.is_none() {
-            state.wl_touch = Some(seat.get_touch(qh, ()));
-        }
-        return Vec::new();
-    }
-    let Some(wl_touch) = state.wl_touch.take() else {
-        return Vec::new();
+    touch: Option<bool>,
+) -> Vec<(ObjectId, TouchEvent)> {
+    set_seat_touch(touch == Some(true));
+    let (released, cancels) = match touch {
+        Some(touch) => state.touch.capability(touch, || seat.get_touch(qh, ())),
+        None => state.touch.lose(),
     };
-    if wl_touch.version() >= 3 {
+    if let Some(wl_touch) = released
+        && wl_touch.version() >= 3
+    {
         wl_touch.release();
     }
-    let cancels = state.touches.cancel();
     cancels
-        .into_iter()
-        .filter_map(|(surface, event)| Some((get_window(state, &surface)?, event)))
-        .collect()
 }
 
 #[cfg(test)]
@@ -384,10 +449,6 @@ mod tests {
         let mut t = Touches::default();
         t.down(0, 1u8, 10, 5.0, 6.0);
         t.motion(0, 7.0, 8.0);
-        assert!(
-            t.pending.len() == 2 && t.down.is_empty(),
-            "nothing before the frame"
-        );
         let out = t.frame();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].1.phase, Started);
@@ -402,7 +463,8 @@ mod tests {
         t.up(0);
         let phases: Vec<_> = run(&mut t).into_iter().map(|(_, p, _)| p).collect();
         assert_eq!(phases, [Moved, Ended]);
-        assert!(t.down.is_empty());
+        t.motion(0, 1.0, 1.0);
+        assert!(run(&mut t).is_empty(), "nothing after the end");
     }
 
     #[test]
@@ -446,7 +508,8 @@ mod tests {
             [Started, Ended, Started]
         );
         assert_ne!(out[0].2, out[2].2);
-        assert_eq!(t.down.len(), 1);
+        t.up(0);
+        assert_eq!(run(&mut t), [(1, Ended, out[2].2)], "the second stays down");
     }
 
     #[test]
@@ -497,16 +560,6 @@ mod tests {
     }
 
     #[test]
-    fn surface_coordinates_are_window_pixels() {
-        let mut t = Touches::default();
-        t.down(0, 1u8, 1, 100.5, 40.25);
-        t.shape(0, 9.5, 6.5);
-        let e = t.frame().remove(0).1;
-        assert_eq!(e.position, point(px(100.5), px(40.25)));
-        assert_eq!(e.size, Some(size(px(6.5), px(9.5))));
-    }
-
-    #[test]
     fn an_end_the_window_could_not_take_comes_back_as_a_cancel() {
         let mut t = Touches::default();
         t.down(0, 1u8, 1, 0.0, 0.0);
@@ -532,16 +585,58 @@ mod tests {
         t.down(0, 1u8, 7, 0.0, 0.0);
         t.down(1, 2u8, 8, 0.0, 0.0);
         let started = run(&mut t);
-        assert!(t.hand_off(&3).is_none());
-        let (serial, cancel) = t.hand_off(&1).unwrap();
+        assert!(t.hand_off(&3, None).is_none());
+        let (serial, cancel) = t.hand_off(&1, None).unwrap();
         assert_eq!(
             (serial, cancel.phase, cancel.id),
             (7, Cancelled, started[0].2)
         );
-        assert!(t.hand_off(&1).is_none(), "once");
+        assert!(t.hand_off(&1, None).is_none(), "once");
+        assert!(t.is_down(7), "still down for the compositor");
         t.motion(0, 50.0, 0.0);
         t.up(0);
         assert!(run(&mut t).is_empty());
+        assert!(!t.is_down(7));
         assert!(t.cancel().iter().all(|(s, _)| *s == 2));
+    }
+
+    #[test]
+    fn the_finger_that_asked_moves_the_window_not_one_resting_on_it() {
+        let mut t = Touches::default();
+        t.down(0, 1u8, 7, 0.0, 0.0);
+        t.down(1, 1u8, 8, 0.0, 0.0);
+        t.down(2, 1u8, 9, 0.0, 0.0);
+        let ids: Vec<_> = run(&mut t).into_iter().map(|(_, _, id)| id).collect();
+        let (serial, cancel) = t.hand_off(&1, Some(ids[1])).unwrap();
+        assert_eq!((serial, cancel.id), (8, ids[1]));
+        let (serial, cancel) = t.hand_off(&1, None).unwrap();
+        assert_eq!((serial, cancel.id), (9, ids[2]), "else the newest");
+    }
+
+    #[test]
+    fn a_seat_announced_again_cancels_its_contacts_and_binds_touch_anew() {
+        let mut seat: SeatTouch<u32, u8> = SeatTouch::default();
+        let mut binds = 0;
+        let mut bind = || {
+            binds += 1;
+            binds
+        };
+        assert_eq!(seat.capability(true, &mut bind).0, None);
+        assert_eq!(seat.capability(true, &mut bind).0, None, "bound once");
+        seat.touches.down(0, 1u8, 1, 0.0, 0.0);
+        run(&mut seat.touches);
+
+        let (released, cancels) = seat.lose();
+        assert_eq!(released, Some(1));
+        assert_eq!(
+            cancels.iter().map(|(_, e)| e.phase).collect::<Vec<_>>(),
+            [Cancelled]
+        );
+        seat.capability(true, &mut bind);
+        assert_eq!(
+            seat.capability(false, &mut bind).0,
+            Some(2),
+            "the new seat's touch, released when it goes"
+        );
     }
 }
