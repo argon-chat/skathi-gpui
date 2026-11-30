@@ -6,18 +6,14 @@ use std::{
     sync::Arc,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
-use std::{
-    ffi::OsString,
-    fs::File,
-    io::Read as _,
-    os::fd::{AsFd, AsRawFd},
-    time::Duration,
-};
+use std::{ffi::OsString, io::Read as _, os::fd::AsRawFd, time::Duration};
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
+use std::{fs::File, os::fd::AsFd};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use anyhow::ensure;
 use anyhow::{Context as _, anyhow};
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 use ashpd::{
     desktop::{
         Request,
@@ -54,11 +50,14 @@ pub(crate) const SCROLL_LINES: f32 = 3.0;
 pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
 #[cfg(any(feature = "wayland", feature = "x11"))]
 pub(crate) const DOUBLE_CLICK_DISTANCE: Pixels = px(5.0);
+#[cfg(feature = "keyring")]
 pub(crate) const KEYRING_LABEL: &str = "zed-github-account";
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 const FILE_PICKER_PORTAL_MISSING: &str =
     "Couldn't open file picker due to missing xdg-desktop-portal implementation.";
+#[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+const FILE_PICKER_UNAVAILABLE: &str = "File pickers need the xdg-portal feature.";
 
 #[derive(Default)]
 pub(crate) struct PlatformHandlers {
@@ -265,8 +264,8 @@ async fn listen_for_system_power_events(
 ) -> anyhow::Result<()> {
     use futures::StreamExt as _;
 
-    let connection = ashpd::zbus::Connection::system().await?;
-    let proxy = ashpd::zbus::Proxy::new(
+    let connection = zbus::Connection::system().await?;
+    let proxy = zbus::Proxy::new(
         &connection,
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
@@ -619,7 +618,7 @@ impl Platform for LinuxPlatform {
                 let sender = common.power_sender.clone();
                 common.power_mode_listener = Some(common.background_executor.spawn(async move {
                     let result = async {
-                        let connection = ashpd::zbus::Connection::system().await?;
+                        let connection = zbus::Connection::system().await?;
                         crate::linux::power::monitor_power_mode(&connection, |mode| {
                             sender.send(SystemPowerEvent::ModeChanged(mode))?;
                             Ok(())
@@ -635,14 +634,15 @@ impl Platform for LinuxPlatform {
         });
     }
 
-    #[cfg(not(any(feature = "wayland", feature = "x11")))]
+    #[cfg(not(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11"))))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         Task::ready(Err(anyhow!(
-            "Idle sleep prevention for {reason:?} requires a Linux windowing backend"
+            "Idle sleep prevention for {reason:?} requires a Linux windowing backend and the \
+             desktop portal"
         )))
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
     fn prevent_idle_sleep(&self, reason: &str) -> Task<Result<ActivityGuard>> {
         let executor = self.background_executor();
         let (guard_tx, guard_rx) = oneshot::channel();
@@ -828,10 +828,13 @@ impl Platform for LinuxPlatform {
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let _ = (done_tx.send(Ok(None)), options);
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
+        #[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+        let _ = (done_tx.send(Err(anyhow!(FILE_PICKER_UNAVAILABLE))), options);
+
+        #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         let identifier = self.connection.borrow().window_identifier();
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
+        #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         self.foreground_executor()
             .spawn(async move {
                 let title = if options.directories {
@@ -889,10 +892,17 @@ impl Platform for LinuxPlatform {
         #[cfg(not(any(feature = "wayland", feature = "x11")))]
         let _ = (done_tx.send(Ok(None)), directory, suggested_name);
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
+        #[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+        let _ = (
+            done_tx.send(Err(anyhow!(FILE_PICKER_UNAVAILABLE))),
+            directory,
+            suggested_name,
+        );
+
+        #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         let identifier = self.connection.borrow().window_identifier();
 
-        #[cfg(any(feature = "wayland", feature = "x11"))]
+        #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
         self.foreground_executor()
             .spawn({
                 let directory = directory.to_owned();
@@ -1083,6 +1093,22 @@ impl Platform for LinuxPlatform {
         self.with_common(|common| common.auto_hide_scrollbars)
     }
 
+    #[cfg(not(feature = "keyring"))]
+    fn write_credentials(&self, _url: &str, _username: &str, _password: &[u8]) -> Task<Result<()>> {
+        Task::ready(Err(anyhow!("credentials storage is not available")))
+    }
+
+    #[cfg(not(feature = "keyring"))]
+    fn read_credentials(&self, _url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
+        Task::ready(Err(anyhow!("credentials storage is not available")))
+    }
+
+    #[cfg(not(feature = "keyring"))]
+    fn delete_credentials(&self, _url: &str) -> Task<Result<()>> {
+        Task::ready(Err(anyhow!("credentials storage is not available")))
+    }
+
+    #[cfg(feature = "keyring")]
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
         let url = url.to_string();
         let username = username.to_string();
@@ -1102,6 +1128,7 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    #[cfg(feature = "keyring")]
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>> {
         let url = url.to_string();
         self.background_executor().spawn(async move {
@@ -1130,6 +1157,7 @@ impl Platform for LinuxPlatform {
         })
     }
 
+    #[cfg(feature = "keyring")]
     fn delete_credentials(&self, url: &str) -> Task<Result<()>> {
         let url = url.to_string();
         self.background_executor().spawn(async move {
@@ -1214,7 +1242,56 @@ async fn run_open_commands(
     false
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+pub(super) fn open_uri_internal(
+    executor: BackgroundExecutor,
+    uri: &str,
+    activation_token: Option<String>,
+    environment: GraphicalEnvironment,
+) {
+    if let Some(uri) = url::Url::parse(uri).log_err() {
+        executor
+            .spawn(async move {
+                run_open_commands(
+                    uri.as_str().as_ref(),
+                    activation_token.as_deref(),
+                    &environment,
+                )
+                .await;
+            })
+            .detach();
+    }
+}
+
+#[cfg(all(not(feature = "xdg-portal"), any(feature = "wayland", feature = "x11")))]
+pub(super) fn reveal_path_internal(
+    executor: BackgroundExecutor,
+    path: PathBuf,
+    activation_token: Option<String>,
+    environment: GraphicalEnvironment,
+) {
+    executor
+        .spawn(async move {
+            if !path.exists() {
+                log::error!("Failed to reveal {}: it does not exist", path.display());
+                return;
+            }
+            let directory = if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or(Path::new(""))
+            };
+            run_open_commands(
+                directory.as_os_str(),
+                activation_token.as_deref(),
+                &environment,
+            )
+            .await;
+        })
+        .detach();
+}
+
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 pub(super) fn open_uri_internal(
     executor: BackgroundExecutor,
     uri: &str,
@@ -1249,7 +1326,7 @@ pub(super) fn open_uri_internal(
     }
 }
 
-#[cfg(any(feature = "x11", feature = "wayland"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "x11", feature = "wayland")))]
 pub(super) fn reveal_path_internal(
     executor: BackgroundExecutor,
     path: PathBuf,
@@ -1801,7 +1878,7 @@ pub(super) fn compositor_gpu_hint_from_dev_t(dev: u64) -> Option<gpui_wgpu::Comp
     })
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 async fn inhibit_idle_sleep(reason: String, executor: BackgroundExecutor) -> Result<ActivityGuard> {
     let proxy = InhibitProxy::new()
         .await
@@ -1820,7 +1897,7 @@ async fn inhibit_idle_sleep(reason: String, executor: BackgroundExecutor) -> Res
     Ok(release_on_drop(request, executor))
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 fn release_on_drop(request: Request<()>, executor: BackgroundExecutor) -> ActivityGuard {
     ActivityGuard::new(move || {
         executor
@@ -1835,7 +1912,7 @@ fn release_on_drop(request: Request<()>, executor: BackgroundExecutor) -> Activi
     })
 }
 
-#[cfg(any(feature = "wayland", feature = "x11"))]
+#[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
 async fn await_idle_sleep_prevention(
     guard_rx: oneshot::Receiver<Result<ActivityGuard>>,
     executor: &BackgroundExecutor,
@@ -1928,7 +2005,7 @@ mod tests {
         ),);
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
     mod idle_sleep_prevention {
         use super::super::await_idle_sleep_prevention;
         use anyhow::{Result, anyhow};

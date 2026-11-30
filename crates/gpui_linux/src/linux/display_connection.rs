@@ -190,7 +190,7 @@ impl DisplayConnection {
         dispatch!(self, connection => connection.read_from_clipboard(), headless => None)
     }
 
-    #[cfg(any(feature = "wayland", feature = "x11"))]
+    #[cfg(all(feature = "xdg-portal", any(feature = "wayland", feature = "x11")))]
     pub(crate) fn window_identifier(
         &self,
     ) -> futures::future::BoxFuture<'static, Option<ashpd::WindowIdentifier>> {

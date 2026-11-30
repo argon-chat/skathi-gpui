@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::Context as _;
+#[cfg(feature = "xdg-portal")]
 use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -1897,6 +1898,7 @@ impl WaylandConnection {
         "Wayland"
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub(crate) fn window_identifier(
         &self,
     ) -> impl Future<Output = Option<WindowIdentifier>> + Send + 'static {

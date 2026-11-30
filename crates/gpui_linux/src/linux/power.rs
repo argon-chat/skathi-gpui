@@ -1,10 +1,10 @@
-use ashpd::zbus::{
+use futures::{StreamExt as _, stream};
+use gpui::PowerMode;
+use zbus::{
     Connection, Proxy,
     fdo::PropertiesProxy,
     proxy::{Builder, CacheProperties},
 };
-use futures::{StreamExt as _, stream};
-use gpui::PowerMode;
 
 // The UPower namespace replaced net.hadess in v0.20; prefer it while retaining
 // compatibility with older daemons.
@@ -137,7 +137,7 @@ mod tests {
         ($name:ident, $interface:literal) => {
             struct $name(Arc<parking_lot::Mutex<String>>);
 
-            #[ashpd::zbus::interface(name = $interface, crate = "ashpd::zbus")]
+            #[zbus::interface(name = $interface)]
             impl $name {
                 #[zbus(property)]
                 fn active_profile(&self) -> String {
@@ -184,7 +184,7 @@ mod tests {
         let (_bus, address) = TestBus::start()?;
         let modern_profile = Arc::new(parking_lot::Mutex::new("balanced".to_owned()));
         let legacy_profile = Arc::new(parking_lot::Mutex::new("balanced".to_owned()));
-        let server = ashpd::zbus::connection::Builder::address(address.as_str())?
+        let server = zbus::connection::Builder::address(address.as_str())?
             .serve_at(
                 POWER_PROFILES_SERVICES[0].1,
                 ModernProfiles(modern_profile.clone()),
@@ -195,7 +195,7 @@ mod tests {
             )?
             .build()
             .await?;
-        let connection = ashpd::zbus::connection::Builder::address(address.as_str())?
+        let connection = zbus::connection::Builder::address(address.as_str())?
             .build()
             .await?;
         let (sender, mut receiver) = mpsc::unbounded();
@@ -234,7 +234,7 @@ mod tests {
                             service,
                             HashMap::from([(
                                 "ActiveProfile",
-                                ashpd::zbus::zvariant::Value::from(profile),
+                                zbus::zvariant::Value::from(profile),
                             )]),
                             Vec::<&str>::new(),
                         ),

@@ -2,10 +2,13 @@
 //!
 //! This module uses the [ashpd] crate
 
+#[cfg(feature = "xdg-portal")]
 use ashpd::desktop::settings::{ColorScheme, Settings};
 use calloop::channel::{Channel, Sender};
 use calloop::{EventSource, Poll, PostAction, Readiness, Token, TokenFactory};
+#[cfg(feature = "xdg-portal")]
 use futures::future::BoxFuture;
+#[cfg(feature = "xdg-portal")]
 use smol::stream::StreamExt;
 
 use gpui::{BackgroundExecutor, Task, WindowAppearance};
@@ -45,6 +48,13 @@ impl XDPEventSource {
     }
 }
 
+/// Without the portal, the source never emits, and the platform keeps its default settings.
+#[cfg(not(feature = "xdg-portal"))]
+async fn listen(_sender: Sender<Event>) -> anyhow::Result<()> {
+    Ok(())
+}
+
+#[cfg(feature = "xdg-portal")]
 async fn listen(sender: Sender<Event>) -> anyhow::Result<()> {
     let settings = Settings::new().await?;
 
@@ -222,6 +232,7 @@ fn text_scale_factor(value: f64) -> Option<f32> {
     Some((value as f32).clamp(MIN_TEXT_SCALE_FACTOR, MAX_TEXT_SCALE_FACTOR))
 }
 
+#[cfg(feature = "xdg-portal")]
 fn window_appearance_from_color_scheme(cs: ColorScheme) -> WindowAppearance {
     match cs {
         ColorScheme::PreferDark => WindowAppearance::Dark,

@@ -17,12 +17,20 @@ path = "src/gpui_linux.rs"
 doctest = false
 
 [features]
-default = ["wayland", "x11"]
+default = ["wayland", "x11", "accessibility", "xdg-portal", "keyring", "notifications"]
 test-support = ["gpui/test-support"]
+# AT-SPI accessibility adapter for windows.
+accessibility = ["dep:accesskit_unix"]
+# XDG desktop portals: file chooser, open URI, appearance settings, idle inhibit.
+xdg-portal = ["dep:ashpd"]
+# Secret Service credentials storage.
+keyring = ["dep:oo7"]
+# Desktop notifications over the XDG notifications interface.
+notifications = ["dep:notify-rust"]
 wayland = [
-    "dep:accesskit_unix",
     "gpui_wgpu",
-    "ashpd/wayland",
+    "ashpd?/wayland",
+    "zbus",
 
     "calloop-wayland-source",
     "wayland-backend",
@@ -38,9 +46,8 @@ wayland = [
     "uuid/v5",
 ]
 x11 = [
-    "dep:accesskit_unix",
     "gpui_wgpu",
-    "ashpd",
+    "zbus",
 
     "as-raw-xcb-connection",
     "x11rb",
@@ -77,16 +84,17 @@ url.workspace = true
 uuid.workspace = true
 
 # Always used
-oo7 = { workspace = true, features = [
+oo7 = { workspace = true, optional = true, features = [
     "async-std",
     "native_crypto",
 ] }
 calloop = "0.14.3"
-notify-rust.workspace = true
+notify-rust = { workspace = true, optional = true }
 raw-window-handle.workspace = true
 
 # Used in both windowing options
 ashpd = { workspace = true, optional = true }
+zbus = { version = "5.13", default-features = false, features = ["async-io"], optional = true }
 filedescriptor = { version = "0.8.2", optional = true }
 open = { version = "5.2.0", optional = true }
 xkbcommon = { workspace = true, optional = true }
