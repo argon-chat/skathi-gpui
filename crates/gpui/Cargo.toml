@@ -204,7 +204,7 @@ futures-concurrency.workspace = true
 postage = { workspace = true, features = ["blocking"] }
 web-time.workspace = true
 # Path only, so packaging drops it: as a versioned dev-dependency it would be a publish cycle.
-gpui_platform = { package = "skathi-gpui-platform", path = "../gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { package = "skathi-gpui-platform", path = "../gpui_platform", default-features = false, features = ["font-kit", "wayland", "x11", "accessibility", "xdg-portal", "keyring", "notifications"] }
 gpui_util.workspace = true
 lyon_extra = "1.1.0"
 rand = { workspace = true, default-features = true }

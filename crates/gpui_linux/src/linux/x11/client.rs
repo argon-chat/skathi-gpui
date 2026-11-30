@@ -1,6 +1,7 @@
 mod document_drag;
 use crate::linux::pinch::PinchMotion;
 use anyhow::{Context as _, anyhow};
+#[cfg(feature = "xdg-portal")]
 use ashpd::WindowIdentifier;
 use calloop::{
     LoopHandle, RegistrationToken,
@@ -2059,6 +2060,7 @@ impl X11Client {
         Some(handles)
     }
 
+    #[cfg(feature = "xdg-portal")]
     pub(crate) fn window_identifier(
         &self,
     ) -> impl Future<Output = Option<WindowIdentifier>> + Send + 'static {

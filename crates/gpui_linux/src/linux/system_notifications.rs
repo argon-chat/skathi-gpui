@@ -35,6 +35,10 @@ impl SystemNotificationState {
         }
     }
 
+    #[cfg(not(feature = "notifications"))]
+    pub(crate) fn show(&self, _app_name: Option<&str>, _notification: SystemNotification) {}
+
+    #[cfg(feature = "notifications")]
     pub(crate) fn show(&self, app_name: Option<&str>, notification: SystemNotification) {
         let mut builder = notify_rust::Notification::new();
         if let Some(app_name) = app_name {

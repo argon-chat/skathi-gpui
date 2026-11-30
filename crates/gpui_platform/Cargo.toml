@@ -17,7 +17,7 @@ path = "src/gpui_platform.rs"
 doctest = false
 
 [features]
-default = ["multithreaded", "windows-manifest"]
+default = ["multithreaded", "windows-manifest", "accessibility", "xdg-portal", "keyring", "notifications"]
 # Embedding applications can provide their own executable manifest.
 windows-manifest = ["gpui/windows-manifest"]
 # Threads in the browser: needs a nightly toolchain and a cross-origin-isolated
@@ -31,6 +31,10 @@ screen-capture = ["gpui/screen-capture", "gpui_macos/screen-capture", "gpui_wind
 runtime_shaders = ["gpui_macos/runtime_shaders", "gpui_ios/runtime_shaders"]
 wayland = ["gpui_linux/wayland"]
 x11 = ["gpui_linux/x11"]
+accessibility = ["gpui_linux/accessibility"]
+xdg-portal = ["gpui_linux/xdg-portal"]
+keyring = ["gpui_linux/keyring"]
+notifications = ["gpui_linux/notifications"]
 
 [[bench]]
 name = "atlas_upload"
