@@ -1407,28 +1407,34 @@ impl LayoutStyle {
         // An ARBITRARY track list (`1fr auto`, `minmax(0,1fr) 200px`), which
         // `to_grid_repeat`'s one-shape `repeat()` cannot express. Each track is
         // already in `minmax()` normal form, so this is a straight translation.
-        fn to_track_size_min(size: crate::GridTrackSize) -> taffy::MinTrackSizingFunction {
+        fn to_track_size_min(
+            size: crate::GridTrackSize,
+            scale_factor: f32,
+        ) -> taffy::MinTrackSizingFunction {
             use crate::GridTrackSize as G;
             use taffy::MinTrackSizingFunction as M;
             match size {
                 G::Auto => M::auto(),
                 G::MinContent => M::min_content(),
                 G::MaxContent => M::max_content(),
-                G::Px(v) => M::length(v),
+                G::Px(v) => M::length(v * scale_factor),
                 G::Percent(v) => M::percent(v),
                 // `<flex>` is not a valid track MINIMUM in CSS; it computes to
                 // `auto` there, so it does here.
                 G::Fr(_) => M::auto(),
             }
         }
-        fn to_track_size_max(size: crate::GridTrackSize) -> taffy::MaxTrackSizingFunction {
+        fn to_track_size_max(
+            size: crate::GridTrackSize,
+            scale_factor: f32,
+        ) -> taffy::MaxTrackSizingFunction {
             use crate::GridTrackSize as G;
             use taffy::MaxTrackSizingFunction as M;
             match size {
                 G::Auto => M::auto(),
                 G::MinContent => M::min_content(),
                 G::MaxContent => M::max_content(),
-                G::Px(v) => M::length(v),
+                G::Px(v) => M::length(v * scale_factor),
                 G::Percent(v) => M::percent(v),
                 G::Fr(v) => M::fr(v),
             }
@@ -1436,9 +1442,14 @@ impl LayoutStyle {
         fn to_grid_tracks<T: taffy::style::CheapCloneStr>(
             tracks: &Option<Vec<crate::GridTrack>>,
             auto: Option<crate::GridAutoRepeat>,
+            scale_factor: f32,
         ) -> Option<Vec<taffy::GridTemplateComponent<T>>> {
-            let track =
-                |t: &crate::GridTrack| minmax(to_track_size_min(t.min), to_track_size_max(t.max));
+            let track = |t: &crate::GridTrack| {
+                minmax(
+                    to_track_size_min(t.min, scale_factor),
+                    to_track_size_max(t.max, scale_factor),
+                )
+            };
             tracks.as_ref().map(|list| {
                 // vue-native fork: one `repeat(auto-fill | auto-fit, …)` run,
                 // which taffy expands against the container at layout time.
@@ -1510,10 +1521,18 @@ impl LayoutStyle {
                     }
                 }),
             // An explicit track list wins over the `repeat(N, …)` shorthand.
-            grid_template_rows: to_grid_tracks(&self.vn_grid_rows, self.vn_grid_rows_auto)
-                .unwrap_or_else(|| to_grid_repeat(&self.grid_rows)),
-            grid_template_columns: to_grid_tracks(&self.vn_grid_cols, self.vn_grid_cols_auto)
-                .unwrap_or_else(|| to_grid_repeat(&self.grid_cols)),
+            grid_template_rows: to_grid_tracks(
+                &self.vn_grid_rows,
+                self.vn_grid_rows_auto,
+                scale_factor,
+            )
+            .unwrap_or_else(|| to_grid_repeat(&self.grid_rows)),
+            grid_template_columns: to_grid_tracks(
+                &self.vn_grid_cols,
+                self.vn_grid_cols_auto,
+                scale_factor,
+            )
+            .unwrap_or_else(|| to_grid_repeat(&self.grid_cols)),
             grid_auto_columns: self
                 .vn_grid_auto_cols
                 .as_ref()
@@ -1521,7 +1540,10 @@ impl LayoutStyle {
                     tracks
                         .iter()
                         .map(|track| {
-                            minmax(to_track_size_min(track.min), to_track_size_max(track.max))
+                            minmax(
+                                to_track_size_min(track.min, scale_factor),
+                                to_track_size_max(track.max, scale_factor),
+                            )
                         })
                         .collect()
                 })
@@ -1533,7 +1555,10 @@ impl LayoutStyle {
                     tracks
                         .iter()
                         .map(|track| {
-                            minmax(to_track_size_min(track.min), to_track_size_max(track.max))
+                            minmax(
+                                to_track_size_min(track.min, scale_factor),
+                                to_track_size_max(track.max, scale_factor),
+                            )
                         })
                         .collect()
                 })
@@ -2533,6 +2558,68 @@ mod tests {
             let layout = tree.layout(child).unwrap();
             assert_eq!(layout.size.width, 100.0);
             assert_eq!(layout.location.x, index as f32 * 100.0);
+        }
+    }
+
+    #[test]
+    fn pixel_tracks_follow_the_display_scale() {
+        use crate::{GridTrack, GridTrackSize as Track};
+        let mut tree = TaffyTree::<()>::new();
+        let children: Vec<_> = (0..6)
+            .map(|_| tree.new_leaf(Default::default()).unwrap())
+            .collect();
+        let style = Style {
+            display: crate::Display::Grid,
+            size: Size {
+                width: Length::Definite(Pixels(600.0).into()),
+                height: Length::Auto,
+            },
+            vn_grid_cols: Some(vec![
+                GridTrack::fixed(Track::Px(220.0)),
+                GridTrack {
+                    min: Track::Px(96.0),
+                    max: Track::Fr(1.0),
+                },
+                GridTrack {
+                    min: Track::Auto,
+                    max: Track::Px(220.0),
+                },
+            ]),
+            vn_grid_auto_rows: Some(vec![GridTrack::fixed(Track::Px(40.0))]),
+            ..Default::default()
+        };
+        let root = tree
+            .new_with_children(
+                LayoutStyle::new(&style, Pixels(16.0), 2.0).to_taffy(),
+                &children,
+            )
+            .unwrap();
+        tree.compute_layout(
+            root,
+            TaffySize {
+                width: TaffyAvailableSpace::Definite(1200.0),
+                height: TaffyAvailableSpace::MaxContent,
+            },
+        )
+        .unwrap();
+        for (child, (x, y, width)) in children.into_iter().zip([
+            (0.0, 0.0, 440.0),
+            (440.0, 0.0, 320.0),
+            (760.0, 0.0, 440.0),
+            (0.0, 80.0, 440.0),
+            (440.0, 80.0, 320.0),
+            (760.0, 80.0, 440.0),
+        ]) {
+            let layout = tree.layout(child).unwrap();
+            assert_eq!(
+                (
+                    layout.location.x,
+                    layout.location.y,
+                    layout.size.width,
+                    layout.size.height
+                ),
+                (x, y, width, 80.0)
+            );
         }
     }
 
