@@ -5779,9 +5779,9 @@ version = "0.10.0"
 
 [[package]]
 name = "skathi-taffy"
-version = "0.16.0"
+version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "928e1f9fe087ec7864294e5b656239664424bf132e0b73f7381e0b7177be70a1"
+checksum = "0761f442b579357deb41795df8276e77300fd1e156cf443f6374a3526156c6d3"
 dependencies = [
  "rustc-hash 2.1.3",
  "serde",
