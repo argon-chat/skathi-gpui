@@ -657,10 +657,8 @@ impl Interactivity {
         });
     }
 
-    /// Registers a callback resolving a payload to offer the platform if a drag started by this
-    /// element leaves the window. It is invoked at most once per drag gesture, when the pointer
-    /// exits the viewport. Must be called after [`Self::on_drag`], with the same dragged value
-    /// type `T`.
+    /// Resolves the outbound payload once when a drag moves outside the viewport or onto a covering
+    /// window on Windows. Call after [`Self::on_drag`] with the same dragged value type `T`.
     pub fn external_drag_payload<T>(
         &mut self,
         resolver: impl Fn(&T, &mut Window, &mut App) -> Option<ExternalDragPayload> + 'static,
@@ -1726,10 +1724,8 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
-    /// Registers a callback resolving a payload to offer the platform if a drag started by this
-    /// element leaves the window. It is invoked at most once per drag gesture, when the pointer
-    /// exits the viewport. Must be called after [`Self::on_drag`], with the same dragged value
-    /// type `T`.
+    /// Resolves the outbound payload once when a drag moves outside the viewport or onto a covering
+    /// window on Windows. Call after [`Self::on_drag`] with the same dragged value type `T`.
     /// The fluent API equivalent to [`Interactivity::external_drag_payload`].
     fn external_drag_payload<T>(
         mut self,

@@ -10421,6 +10421,10 @@ impl Window {
             }
         }
         if let (Some(handler), PlatformInput::FileDrop(drag)) = (self.external_drop, &event) {
+            if matches!(drag, FileDropEvent::Ended) && cx.end_platform_drag(self.handle.window_id())
+            {
+                self.refresh();
+            }
             self.pointer_inside = !matches!(drag, FileDropEvent::Exited | FileDropEvent::Ended);
             match drag {
                 FileDropEvent::Entered { position, .. }
@@ -10682,19 +10686,19 @@ impl Window {
         if mouse_move.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
-            return;
-        }
-        if !self.platform_window.can_start_external_drag() {
-            return;
-        }
-        let Some(payload_source) = cx
-            .active_drag
-            .as_mut()
-            .and_then(|drag| drag.external_payload_source.take())
-        else {
+        let Some(drag) = cx.active_drag.as_mut() else {
             return;
         };
+        if drag.external_payload_source.is_none()
+            || (Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position)
+                && !self
+                    .platform_window
+                    .is_external_drag_point_covered(mouse_move.position))
+            || !self.platform_window.can_start_external_drag()
+        {
+            return;
+        }
+        let payload_source = drag.external_payload_source.take().unwrap();
         let Some(payload) = payload_source(self, cx) else {
             return;
         };
@@ -14547,6 +14551,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn first_move_onto_a_covering_window_promotes_the_file_drag(cx: &mut TestAppContext) {
+        let path = PathBuf::from("folder");
+        let (_, cx) = cx.add_window_view(|_, _| FileDragView {
+            path: path.clone(),
+            observed_drag_moves: Default::default(),
+            observed_drops: Default::default(),
+        });
+        let handle = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.window_handle()
+        });
+        let platform_window = cx.test_window(handle);
+        platform_window.set_start_external_drag_result(true);
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        platform_window.set_external_drag_point_covered(true);
+        cx.simulate_mouse_move(
+            point(px(30.), px(10.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert_eq!(platform_window.external_drag_files(), [(path, true)]);
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+    }
+
+    #[gpui::test]
     fn file_drag_is_promoted_once_and_restored_in_source_window(cx: &mut TestAppContext) {
         struct Drag {
             window: AnyWindowHandle,
@@ -14611,10 +14644,13 @@ mod tests {
         let successful_path = PathBuf::from("/tmp/successful-drag");
         let successful = start_drag(cx, successful_path.clone(), true);
         let outside_position = point(px(-1.), px(20.));
+        let covered_position = point(px(21.), px(20.));
+        cx.test_window(successful.window)
+            .set_external_drag_point_covered(true);
         let update_result = cx.update_window(successful.window, |_, window, cx| {
             window.dispatch_event(
                 MouseMoveEvent {
-                    position: outside_position,
+                    position: covered_position,
                     pressed_button: Some(MouseButton::Left),
                     modifiers: Default::default(),
                 }
@@ -14635,7 +14671,7 @@ mod tests {
         // down the drag state they built up while the pointer was inside.
         assert_eq!(
             successful.observed_drag_moves.borrow().last(),
-            Some(&outside_position)
+            Some(&covered_position)
         );
 
         let first_destination_exit_count = Rc::new(Cell::new(0));

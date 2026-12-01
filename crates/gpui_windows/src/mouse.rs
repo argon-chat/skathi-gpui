@@ -3,8 +3,23 @@ use std::cell::Cell;
 use gpui::{MouseButton, NavigationDirection, Pixels, Point, Size};
 use windows::Win32::{
     System::SystemServices::*,
-    UI::WindowsAndMessaging::{HTCLIENT, MA_ACTIVATE, MA_NOACTIVATE, WM_LBUTTONDOWN},
+    UI::{
+        Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+        WindowsAndMessaging::{
+            GetSystemMetrics, HTCLIENT, MA_ACTIVATE, MA_NOACTIVATE, SM_SWAPBUTTON, WM_LBUTTONDOWN,
+        },
+    },
 };
+
+pub(super) fn primary_button_down() -> bool {
+    // GetAsyncKeyState reports physical buttons even when Windows swaps their roles.
+    let key = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
+        VK_LBUTTON
+    } else {
+        VK_RBUTTON
+    };
+    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
 
 const BUTTONS: [MouseButton; 5] = [
     MouseButton::Left,
@@ -39,6 +54,7 @@ enum Activation {
         origin: Point<Pixels>,
         threshold: Size<Pixels>,
     },
+    Dragging,
 }
 
 #[derive(Default)]
@@ -79,8 +95,15 @@ impl MousePressState {
         if let Activation::Pressed { origin, threshold } = self.activation.get()
             && (position - origin).exceeds_drag_threshold(threshold)
         {
-            self.clear_activation();
+            self.activation.set(Activation::Dragging);
         }
+    }
+
+    pub(super) fn tracking_background_press(&self) -> bool {
+        matches!(
+            self.activation.get(),
+            Activation::Pressed { .. } | Activation::Dragging
+        )
     }
 
     pub(super) fn release(&self, button: MouseButton, position: Point<Pixels>) -> bool {
@@ -103,9 +126,7 @@ impl MousePressState {
         }
         self.down.set(self.down.get() & held);
         self.cancelled.set(self.cancelled.get() | missed);
-        if missed.contains(MK_LBUTTON)
-            && matches!(self.activation.get(), Activation::Pressed { .. })
-        {
+        if missed.contains(MK_LBUTTON) && self.tracking_background_press() {
             self.clear_activation();
         }
         true
@@ -148,8 +169,10 @@ mod tests {
         state.mouse_activate(false, HTCLIENT, WM_LBUTTONDOWN);
         state.press(MouseButton::Left, at);
         state.moved(at + point(crate::platform::drag_threshold().width + px(1.), px(0.)));
+        assert!(state.tracking_background_press());
         state.moved(at);
         assert!(!state.release(MouseButton::Left, at));
+        assert!(!state.tracking_background_press());
     }
 
     #[test]

@@ -1797,6 +1797,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn can_start_external_drag(&self) -> bool {
         false
     }
+    /// Whether a point inside the client area is covered by another window during a file drag.
+    fn is_external_drag_point_covered(&self, _position: Point<Pixels>) -> bool {
+        false
+    }
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
         false
     }

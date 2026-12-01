@@ -40,6 +40,7 @@ pub(crate) const WM_GPUI_WINDOW_RESIZE: u32 = WM_USER + 14;
 pub(crate) const WM_GPUI_INPUT_PANE: u32 = WM_USER + 15;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+const BACKGROUND_PRESS_TIMER_ID: usize = 2;
 
 /// `SK_WINDOW_MOVE=fake`, for a test host: a window move or resize runs a one-second modal loop that
 /// pumps messages as the system's does, without the button held and without following the real cursor.
@@ -188,6 +189,10 @@ impl WindowsWindowInner {
         let handled = match msg {
             WM_MOUSEACTIVATE => self.handle_mouse_activate(handle, lparam),
             WM_CAPTURECHANGED => self.handle_capture_changed(lparam),
+            WM_CANCELMODE => {
+                self.state.mouse_press.clear_activation();
+                None
+            }
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
@@ -277,12 +282,15 @@ impl WindowsWindowInner {
             WM_GPUI_DOCUMENT_DRAG => {
                 let pending = self.document_drag.take();
                 if let Some((data, done)) = pending {
-                    // OLE owns the message loop until the button is released.
-                    // Reuse the resize-loop frame timer to run JS and paint
-                    // even when normal DXGI wakeups are outside that loop.
-                    self.handle_size_move_loop(handle);
-                    let result = crate::drag_source::perform(data);
-                    self.handle_size_move_loop_exit(handle);
+                    let result = if crate::mouse::primary_button_down() {
+                        // OLE's modal loop needs the resize-loop frame timer for JS and paint.
+                        self.handle_size_move_loop(handle);
+                        let result = crate::drag_source::perform(data);
+                        self.handle_size_move_loop_exit(handle);
+                        result
+                    } else {
+                        gpui::DropOperation::None
+                    };
                     done(result);
                 }
                 Some(0)
@@ -592,7 +600,15 @@ impl WindowsWindowInner {
     }
 
     fn handle_timer_msg(&self, handle: HWND, wparam: WPARAM) -> Option<isize> {
-        if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
+        if wparam.0 == BACKGROUND_PRESS_TIMER_ID {
+            if !self.state.mouse_press.tracking_background_press()
+                || !self.poll_background_press(handle)
+            {
+                // KillTimer can leave a final WM_TIMER in the queue.
+                let _ = unsafe { KillTimer(Some(handle), BACKGROUND_PRESS_TIMER_ID) };
+            }
+            Some(0)
+        } else if wparam.0 == SIZE_MOVE_LOOP_TIMER_ID {
             let mut runnables = self.main_receiver.clone().try_iter();
             while let Some(Ok(runnable)) = runnables.next() {
                 WindowsDispatcher::execute_runnable(runnable);
@@ -601,6 +617,40 @@ impl WindowsWindowInner {
         } else {
             None
         }
+    }
+
+    fn poll_background_press(&self, handle: HWND) -> bool {
+        let mut screen = POINT::default();
+        if unsafe { GetCursorPos(&mut screen) }.is_err() {
+            self.reconcile_mouse_buttons(handle, !MK_LBUTTON);
+            return false;
+        }
+        let mut client = screen;
+        if !unsafe { ScreenToClient(handle, &mut client) }.as_bool() {
+            self.reconcile_mouse_buttons(handle, !MK_LBUTTON);
+            return false;
+        }
+        let position = logical_point(
+            client.x as f32,
+            client.y as f32,
+            self.state.scale_factor.get(),
+        );
+        let over_client = Bounds::new(Point::default(), self.state.logical_size.get())
+            .contains(&position)
+            && unsafe { WindowFromPoint(screen) } == handle;
+        if !crate::mouse::primary_button_down() {
+            // Inside, the real button-up still owns the click and its activation.
+            if !over_client {
+                self.reconcile_mouse_buttons(handle, !MK_LBUTTON);
+            }
+            return false;
+        }
+        // A background HWND only receives captured mouse input over its visible client area.
+        if !over_client && self.state.mouse_position.get() != Some(position) {
+            crate::frame_pacing::wake_frames();
+            self.dispatch_mouse_move(position, Some(MouseButton::Left));
+        }
+        true
     }
 
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
@@ -664,6 +714,14 @@ impl WindowsWindowInner {
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
         let new_position = logical_point(x, y, scale_factor);
+        self.dispatch_mouse_move(new_position, pressed_button)
+    }
+
+    fn dispatch_mouse_move(
+        &self,
+        new_position: Point<Pixels>,
+        pressed_button: Option<MouseButton>,
+    ) -> Option<isize> {
         self.state.mouse_press.moved(new_position);
 
         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
@@ -1032,6 +1090,7 @@ impl WindowsWindowInner {
     fn handle_capture_changed(&self, lparam: LPARAM) -> Option<isize> {
         let new_owner = HWND(lparam.0 as _);
         if !new_owner.is_invalid() {
+            self.state.mouse_press.clear_activation();
             let owner_thread = unsafe { GetWindowThreadProcessId(new_owner, None) };
             let this_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
             if owner_thread != 0 && owner_thread != this_thread {
@@ -1092,7 +1151,24 @@ impl WindowsWindowInner {
         let click_count = self.state.click_state.update(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
         let position = logical_point(x as f32, y as f32, scale_factor);
+        self.state.mouse_position.set(Some(position));
         let first_mouse = self.state.mouse_press.press(button, position);
+        if first_mouse
+            && crate::mouse::primary_button_down()
+            && unsafe {
+                SetTimer(
+                    Some(handle),
+                    BACKGROUND_PRESS_TIMER_ID,
+                    USER_TIMER_MINIMUM,
+                    None,
+                )
+            } == 0
+        {
+            log::error!(
+                "could not track a background press: {}",
+                std::io::Error::last_os_error()
+            );
+        }
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
