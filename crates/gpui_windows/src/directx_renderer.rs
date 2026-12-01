@@ -2200,6 +2200,11 @@ impl DirectXResources {
 
 impl DirectXRenderPipelines {
     pub fn new(devices: &DirectXRendererDevices) -> Result<Self> {
+        #[cfg(debug_assertions)]
+        devices.pipeline_shaders.lock().refresh_debug_sources(
+            &shader_resources::source_dir(),
+            &shader_resources::effects_generated_dir(),
+        );
         let device = &devices.device;
         let shadow_pipeline = PipelineState::new(
             devices,
@@ -2740,6 +2745,8 @@ struct ShaderStages {
 #[derive(Default)]
 pub(crate) struct PipelineShaders {
     modules: HashMap<ShaderModule, ShaderStages>,
+    #[cfg(debug_assertions)]
+    debug_sources: HashMap<shader_resources::ShaderFile, Vec<u8>>,
     blends: HashMap<PipelineBlend, ID3D11BlendState>,
     samplers: Option<[Option<ID3D11SamplerState>; 2]>,
     rasterizer: Option<ID3D11RasterizerState>,
@@ -2751,6 +2758,33 @@ pub(crate) struct PipelineShaders {
 }
 
 impl PipelineShaders {
+    #[cfg(debug_assertions)]
+    fn refresh_debug_sources(&mut self, src: &std::path::Path, effects: &std::path::Path) {
+        use shader_resources::ShaderFile;
+        let files = [ShaderFile::Core, ShaderFile::EffectVertex]
+            .into_iter()
+            .chain(EffectShader::ALL.map(ShaderFile::EffectFragment));
+        for file in files {
+            let source = shader_resources::preprocessed_source(&file.path(src, effects));
+            if let Ok(source) = source {
+                if self.debug_sources.get(&file) == Some(&source) {
+                    continue;
+                }
+                self.debug_sources.insert(file, source);
+            } else {
+                // Let the compiler report missing or broken sources on the next build.
+                self.debug_sources.remove(&file);
+            }
+            self.modules.retain(|module, _| {
+                module.file(ShaderTarget::Vertex) != file
+                    && module.file(ShaderTarget::Fragment) != file
+            });
+            if file == ShaderFile::EffectVertex {
+                self.effect_vertex = None;
+            }
+        }
+    }
+
     fn blend(&mut self, device: &ID3D11Device, mode: PipelineBlend) -> Result<ID3D11BlendState> {
         if let Some(state) = self.blends.get(&mode) {
             return Ok(state.clone());
@@ -3860,6 +3894,34 @@ pub(crate) mod shader_resources {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("effects")
     }
 
+    #[cfg(debug_assertions)]
+    pub(super) fn source_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    }
+
+    #[cfg(debug_assertions)]
+    #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+    pub(super) enum ShaderFile {
+        Core,
+        EffectVertex,
+        EffectFragment(EffectShader),
+    }
+
+    #[cfg(debug_assertions)]
+    impl ShaderFile {
+        pub(super) fn path(
+            self,
+            src: &std::path::Path,
+            effects: &std::path::Path,
+        ) -> std::path::PathBuf {
+            match self {
+                Self::Core => src.join("shaders.hlsl"),
+                Self::EffectVertex => src.join("effects.hlsl"),
+                Self::EffectFragment(effect) => effects.join(format!("{}.hlsl", effect.name())),
+            }
+        }
+    }
+
     fn compile_flags() -> u32 {
         if cfg!(debug_assertions) {
             D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
@@ -3923,6 +3985,40 @@ pub(crate) mod shader_resources {
         compile_blob.context("D3DCompile returned no bytecode")
     }
 
+    #[cfg(debug_assertions)]
+    fn standard_file_include() -> windows::Win32::Graphics::Direct3D::ID3DInclude {
+        use windows::Win32::Graphics::{
+            Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        };
+        use windows::core::Interface;
+
+        // SAFETY: fxc recognizes this sentinel in the include-handler argument.
+        unsafe { ID3DInclude::from_raw(D3D_COMPILE_STANDARD_FILE_INCLUDE as usize as _) }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn preprocessed_source(path: &std::path::Path) -> Result<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DPreprocess;
+
+        let path = dunce::canonicalize(path)?;
+        let source = std::fs::read(&path)?;
+        let name = std::ffi::CString::new(path.to_str().context("shader path is not UTF-8")?)?;
+        let mut output = None;
+        // SAFETY: the source and its filename live through preprocessing and the compiler owns the output.
+        unsafe {
+            D3DPreprocess(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR(name.as_ptr().cast()),
+                None,
+                &standard_file_include(),
+                &mut output,
+                None,
+            )?;
+        }
+        Ok(super::blob_bytes(&output.context("D3DPreprocess returned no source")?).to_vec())
+    }
+
     /// Compiles one HLSL file at runtime, resolving its `#include`s beside it:
     /// the debug build's hot-reload path for gpui's own shaders.
     #[cfg(debug_assertions)]
@@ -3932,10 +4028,7 @@ pub(crate) mod shader_resources {
         target: &str,
     ) -> Result<ID3DBlob> {
         unsafe {
-            use windows::Win32::Graphics::{
-                Direct3D::{Fxc::D3DCompileFromFile, ID3DInclude},
-                Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
+            use windows::Win32::Graphics::Direct3D::Fxc::D3DCompileFromFile;
             use windows::core::HSTRING;
 
             let path = path
@@ -3944,15 +4037,10 @@ pub(crate) mod shader_resources {
             let mut compile_blob = None;
             let mut error_blob = None;
 
-            // really dirty trick because winapi bindings are unhappy otherwise
-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
-            );
-
             let result = D3DCompileFromFile(
                 &HSTRING::from(path.to_str().context("shader path is not UTF-8")?),
                 None,
-                include_handler,
+                &standard_file_include(),
                 PCSTR::from_raw(entry.as_ptr()),
                 PCSTR::from_raw(target.as_ptr()),
                 compile_flags(),
@@ -4082,23 +4170,15 @@ pub(crate) mod shader_resources {
             // `ps_5_0`/`vs_5_0` for effects, `4_1` for every core shader
             // (owner decision 1 — the D3D11 requirement then exists only for
             // apps that actually use `--shading`).
-            let (shader_path, entry, target) = match entry {
-                ShaderModule::Effect(effect) => match target {
-                    ShaderTarget::Vertex => (
-                        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .join("src/effects.hlsl"),
-                        "effect_vertex\0".to_string(),
-                        "vs_5_0\0",
-                    ),
-                    ShaderTarget::Fragment => (
-                        super::shader_resources::effects_generated_dir()
-                            .join(format!("{}.hlsl", effect.name())),
-                        "effect_fragment\0".to_string(),
-                        "ps_5_0\0",
-                    ),
+            let shader_path = entry
+                .file(target)
+                .path(&source_dir(), &effects_generated_dir());
+            let (entry, target) = match entry {
+                ShaderModule::Effect(_) => match target {
+                    ShaderTarget::Vertex => ("effect_vertex\0".to_string(), "vs_5_0\0"),
+                    ShaderTarget::Fragment => ("effect_fragment\0".to_string(), "ps_5_0\0"),
                 },
                 _ => (
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/shaders.hlsl"),
                     format!(
                         "{}_{}\0",
                         entry.as_str(),
@@ -4128,6 +4208,16 @@ pub(crate) mod shader_resources {
 
     #[cfg(debug_assertions)]
     impl ShaderModule {
+        pub(super) fn file(self, target: ShaderTarget) -> ShaderFile {
+            match (self, target) {
+                (Self::Effect(_), ShaderTarget::Vertex) => ShaderFile::EffectVertex,
+                (Self::Effect(effect), ShaderTarget::Fragment) => {
+                    ShaderFile::EffectFragment(effect)
+                }
+                _ => ShaderFile::Core,
+            }
+        }
+
         /// The `shaders.hlsl` entry-point PREFIX. Effects do not have one —
         /// their entry points are fixed (`effect_vertex`/`effect_fragment`) and
         /// live in different files — so this is unreachable for them.
@@ -4192,6 +4282,53 @@ mod app_effect_tests {
 #[cfg(test)]
 mod pipeline_tests {
     use super::*;
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn new_windows_invalidate_only_shaders_whose_debug_sources_changed() -> Result<()> {
+        use std::fs;
+
+        let src = std::env::temp_dir().join(format!("gpui-shaders-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&src)?;
+        let _cleanup = gpui_util::defer(|| {
+            let _ = fs::remove_dir_all(&src);
+        });
+        let effects = src.join("generated");
+        fs::create_dir(&effects)?;
+        fs::write(src.join("shaders.hlsl"), "#include \"alpha.hlsl\"\n")?;
+        fs::write(src.join("alpha.hlsl"), "float alpha = 1;\n")?;
+        fs::write(src.join("effects.hlsl"), "float vertex;\n")?;
+        for effect in EffectShader::ALL {
+            fs::write(
+                effects.join(format!("{}.hlsl", effect.name())),
+                "float fragment;\n",
+            )?;
+        }
+
+        let device = DirectXDevices::warp_for_test()?.device;
+        let mut shaders = PipelineShaders::default();
+        let frost = ShaderModule::Effect(EffectShader::Frost);
+        let glow = ShaderModule::Effect(EffectShader::Glow);
+        shaders.refresh_debug_sources(&src, &effects);
+        for module in [ShaderModule::Quad, frost, glow] {
+            shaders.module(&device, module)?;
+        }
+        shaders.refresh_debug_sources(&src, &effects);
+        assert_eq!(shaders.modules.len(), 3);
+
+        fs::write(src.join("alpha.hlsl"), "float alpha = 2;\n")?;
+        fs::write(effects.join("frost.hlsl"), "float updated;\n")?;
+        shaders.refresh_debug_sources(&src, &effects);
+        assert_eq!(shaders.modules.len(), 1);
+        assert!(shaders.modules.contains_key(&glow));
+        assert!(shaders.effect_vertex.is_some());
+
+        fs::write(src.join("effects.hlsl"), "float changed;\n")?;
+        shaders.refresh_debug_sources(&src, &effects);
+        assert!(shaders.modules.is_empty());
+        assert!(shaders.effect_vertex.is_none());
+        Ok(())
+    }
 
     #[::core::prelude::v1::test]
     fn windows_share_shaders_but_have_their_own_instance_buffers() -> Result<()> {
