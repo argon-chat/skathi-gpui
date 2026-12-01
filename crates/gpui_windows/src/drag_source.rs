@@ -1,11 +1,13 @@
-//! OLE data for a document drag. File contents stay behind IStream until a target asks.
-use gpui::{DropOperation, PlatformDragData, PlatformDragFile, PlatformDragImage};
+//! OLE data for document drags and local file paths. Virtual files are read through IStream on demand.
+use gpui::{DropOperation, FileDragPaths, PlatformDragData, PlatformDragFile, PlatformDragImage};
 use std::{
     ffi::c_void,
     mem::{ManuallyDrop, offset_of, size_of},
     os::windows::ffi::OsStrExt,
+    path::Path,
     sync::Mutex,
 };
+
 use windows::{
     Win32::{
         Foundation::*,
@@ -17,6 +19,11 @@ use windows::{
     },
     core::*,
 };
+
+pub(super) enum DragData {
+    Document(PlatformDragData),
+    Files(FileDragPaths),
+}
 
 #[implement(IDropSource)]
 struct Source;
@@ -449,23 +456,10 @@ unsafe fn object_for(data: &PlatformDragData) -> Result<IDataObject> {
             return Ok(object);
         }
         if data.files.iter().all(|f| f.path.is_some()) {
-            let base = size_of::<DROPFILES>();
-            let mut list = vec![0u8; base];
-            list[..4].copy_from_slice(&(base as u32).to_le_bytes());
-            list[16..20].copy_from_slice(&1u32.to_le_bytes());
-            for file in &data.files {
-                list.extend(
-                    file.path
-                        .as_ref()
-                        .unwrap()
-                        .as_os_str()
-                        .encode_wide()
-                        .chain([0])
-                        .flat_map(u16::to_le_bytes),
-                );
-            }
-            list.extend([0u8; 2]);
-            set_bytes(&object, CF_HDROP.0, &list)?;
+            set_paths(
+                &object,
+                data.files.iter().filter_map(|file| file.path.as_deref()),
+            )?;
         } else {
             set_bytes(
                 &object,
@@ -483,6 +477,36 @@ unsafe fn object_for(data: &PlatformDragData) -> Result<IDataObject> {
                 .into());
             }
         }
+        Ok(object)
+    }
+}
+
+unsafe fn set_paths<'a>(object: &IDataObject, paths: impl Iterator<Item = &'a Path>) -> Result<()> {
+    let base = size_of::<DROPFILES>();
+    let mut list = vec![0u8; base];
+    list[..4].copy_from_slice(&(base as u32).to_le_bytes());
+    list[16..20].copy_from_slice(&1u32.to_le_bytes());
+    for path in paths {
+        let path = std::path::absolute(path).map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        for unit in path.as_os_str().encode_wide() {
+            if unit == 0 {
+                return Err(E_INVALIDARG.into());
+            }
+            list.extend(unit.to_le_bytes());
+        }
+        list.extend([0u8; 2]);
+    }
+    list.extend([0u8; 2]);
+    unsafe { set_bytes(object, CF_HDROP.0, &list) }
+}
+
+unsafe fn object_for_paths(paths: &FileDragPaths) -> Result<IDataObject> {
+    unsafe {
+        let object: IDataObject = SHCreateDataObject(None, None, None::<&IDataObject>)?;
+        set_paths(
+            &object,
+            paths.entries().iter().map(|(path, _)| path.as_path()),
+        )?;
         Ok(object)
     }
 }
@@ -561,6 +585,31 @@ mod tests {
         }
     }
     #[test]
+    fn external_file_and_directory_paths_round_trip_through_cf_hdrop() {
+        unsafe { OleInitialize(None).unwrap() };
+        let _ole = Ole;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = root.join("Cargo.toml");
+        let folder = root.join("src");
+        let paths = FileDragPaths::new([(file.clone(), false), (folder.clone(), true)]);
+        unsafe {
+            let object = object_for_paths(&paths).unwrap();
+            let mut medium = object.GetData(&fmt(CF_HDROP.0, -1, TYMED_HGLOBAL)).unwrap();
+            let mut received = Vec::new();
+            crate::clipboard::with_file_names(HDROP(medium.u.hGlobal.0), |path| {
+                received.push(std::path::PathBuf::from(path))
+            });
+            ReleaseStgMedium(&mut medium);
+            assert_eq!(received, [file, folder]);
+            assert!(
+                std::fs::read_to_string(&received[0])
+                    .unwrap()
+                    .contains("[package]")
+            );
+            assert!(received[1].is_dir());
+        }
+    }
+    #[test]
     fn ole_serves_virtual_items_by_index_only_when_the_target_reads() {
         unsafe { OleInitialize(None).unwrap() };
         let _ole = Ole;
@@ -627,23 +676,28 @@ mod tests {
     }
 }
 
-pub(crate) fn perform(data: PlatformDragData) -> DropOperation {
+pub(super) fn perform(data: DragData) -> DropOperation {
     unsafe {
-        let Ok(object) = object_for(&data) else {
-            return DropOperation::None;
+        let (object, allowed) = match &data {
+            DragData::Document(data) => {
+                let Ok(object) = object_for(data) else {
+                    return DropOperation::None;
+                };
+                if let Some(image) = &data.image {
+                    let _ = image_for(&object, image);
+                }
+                (object, DROPEFFECT(data.allowed as u32))
+            }
+            DragData::Files(paths) => {
+                let Ok(object) = object_for_paths(paths) else {
+                    return DropOperation::None;
+                };
+                (object, DROPEFFECT_COPY)
+            }
         };
-        if let Some(i) = &data.image {
-            let _ = image_for(&object, i);
-        }
         let mut effect = DROPEFFECT_NONE;
         let source: IDropSource = Source.into();
-        if DoDragDrop(
-            &object,
-            &source,
-            DROPEFFECT(data.allowed as u32),
-            &mut effect,
-        ) != DRAGDROP_S_DROP
-        {
+        if DoDragDrop(&object, &source, allowed, &mut effect) != DRAGDROP_S_DROP {
             return DropOperation::None;
         }
         match effect {

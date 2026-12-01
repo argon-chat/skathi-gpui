@@ -244,7 +244,7 @@ impl MouseDownEvent {
 }
 
 /// A mouse up event from the platform
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MouseUpEvent {
     /// Which mouse button was released.
     pub button: MouseButton,
@@ -255,8 +255,19 @@ pub struct MouseUpEvent {
     /// The modifiers that were held down when the mouse was released.
     pub modifiers: Modifiers,
 
-    /// The number of times the button has been clicked.
+    /// The number of clicks, or zero when the platform cancelled the press.
     pub click_count: usize,
+}
+
+impl Default for MouseUpEvent {
+    fn default() -> Self {
+        Self {
+            button: MouseButton::Left,
+            position: Point::default(),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        }
+    }
 }
 
 impl Sealed for MouseUpEvent {}

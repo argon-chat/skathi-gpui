@@ -21,6 +21,7 @@ mod events;
 mod frame_pacing;
 mod haptics;
 mod keyboard;
+mod mouse;
 mod pen;
 mod platform;
 mod pointer_lock;

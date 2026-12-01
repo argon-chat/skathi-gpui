@@ -31,7 +31,10 @@ use windows::{
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
             Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
         },
-        UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
+        UI::{
+            HiDpi::GetSystemMetricsForDpi, Input::KeyboardAndMouse::*, Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::*,
 };
@@ -619,7 +622,20 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     OsString::from_wide(&encoded)
 }
 
+pub(crate) fn drag_threshold() -> Size<Pixels> {
+    unsafe {
+        size(
+            px(GetSystemMetricsForDpi(SM_CXDRAG, 96) as f32),
+            px(GetSystemMetricsForDpi(SM_CYDRAG, 96) as f32),
+        )
+    }
+}
+
 impl Platform for WindowsPlatform {
+    fn drag_threshold(&self) -> Size<Pixels> {
+        drag_threshold()
+    }
+
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
             os: gpui::OperatingSystem::Windows,

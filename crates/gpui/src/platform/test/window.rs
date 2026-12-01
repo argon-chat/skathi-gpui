@@ -64,6 +64,7 @@ pub(crate) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    external_drag_point_covered: bool,
 }
 
 #[derive(Clone)]
@@ -146,6 +147,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            external_drag_point_covered: false,
         })))
     }
     pub fn simulate_close(&self) {
@@ -386,6 +388,10 @@ impl TestWindow {
 
     pub fn set_start_external_drag_result(&self, result: bool) {
         self.0.lock().start_external_drag_result = result;
+    }
+
+    pub fn set_external_drag_point_covered(&self, covered: bool) {
+        self.0.lock().external_drag_point_covered = covered;
     }
 }
 
@@ -724,6 +730,10 @@ impl PlatformWindow for TestWindow {
 
     fn can_start_external_drag(&self) -> bool {
         true
+    }
+
+    fn is_external_drag_point_covered(&self, _: Point<Pixels>) -> bool {
+        self.0.lock().external_drag_point_covered
     }
 
     fn start_external_drag(&self, payload: &crate::ExternalDragPayload) -> bool {

@@ -398,10 +398,18 @@ bitflags::bitflags! {
 
 pub use platform_info::{OperatingSystem, PlatformInfo, PlatformTarget};
 
+/// Per-axis drag distance for platforms without a system setting, in logical pixels.
+pub const DEFAULT_DRAG_THRESHOLD: Size<Pixels> = size(px(2.), px(2.));
+
 #[expect(missing_docs)]
 pub trait Platform: 'static {
     /// Returns the host OS and application target reported by this backend.
     fn platform_info(&self) -> PlatformInfo;
+
+    /// Returns the horizontal and vertical distances a press can move before starting a drag.
+    fn drag_threshold(&self) -> Size<Pixels> {
+        DEFAULT_DRAG_THRESHOLD
+    }
 
     fn background_executor(&self) -> BackgroundExecutor;
     fn foreground_executor(&self) -> ForegroundExecutor;
@@ -1787,6 +1795,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
     fn can_start_external_drag(&self) -> bool {
+        false
+    }
+    /// Whether a point inside the client area is covered by another window during a file drag.
+    fn is_external_drag_point_covered(&self, _position: Point<Pixels>) -> bool {
         false
     }
     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {

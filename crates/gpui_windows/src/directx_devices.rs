@@ -124,6 +124,7 @@ pub(crate) struct DirectXDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pub(crate) pipeline_shaders: Arc<parking_lot::Mutex<crate::directx_renderer::PipelineShaders>>,
     _external_owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -158,6 +159,7 @@ impl DirectXDevices {
             dxgi_factory: external.dxgi_factory,
             device: external.device,
             device_context: external.device_context,
+            pipeline_shaders: Default::default(),
             _external_owner: Some(external.keep_alive),
         })
     }
@@ -203,6 +205,7 @@ impl DirectXDevices {
             dxgi_factory,
             device,
             device_context,
+            pipeline_shaders: Default::default(),
             _external_owner: None,
         })
     }
@@ -224,22 +227,31 @@ fn create_with_fallback<T>(
 
 #[cfg(test)]
 mod software_adapter_tests {
-    use windows::Win32::Graphics::Dxgi::{
-        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory6,
-    };
+    use super::*;
+
+    impl DirectXDevices {
+        pub(crate) fn warp_for_test() -> Result<Self> {
+            let dxgi_factory: IDXGIFactory6 =
+                unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS::default()) }?;
+            let adapter: IDXGIAdapter1 = unsafe { dxgi_factory.EnumWarpAdapter() }?;
+            let mut context = None;
+            let device = get_device(&adapter, Some(&mut context), None, false)?;
+            Ok(Self {
+                adapter,
+                dxgi_factory,
+                device,
+                device_context: context.context("creating the WARP device context")?,
+                pipeline_shaders: Default::default(),
+                _external_owner: None,
+            })
+        }
+    }
 
     /// WARP is the only adapter in a VM without a GPU (Windows Sandbox, a
     /// basic-display RDP host); it has no video engine.
     #[test]
     fn the_warp_adapter_gets_a_device() {
-        let factory: IDXGIFactory6 =
-            unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS::default()) }.unwrap();
-        let warp: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }.unwrap();
-        let mut context = None;
-        let mut level = Default::default();
-        super::get_device(&warp, Some(&mut context), Some(&mut level), false)
-            .expect("a WARP device");
-        assert!(context.is_some());
+        DirectXDevices::warp_for_test().expect("a WARP device");
     }
 }
 

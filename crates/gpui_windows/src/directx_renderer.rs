@@ -147,6 +147,7 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
+    pipeline_shaders: Arc<parking_lot::Mutex<PipelineShaders>>,
     dxgi_device: Option<IDXGIDevice>,
     annotation: Option<ID3DUserDefinedAnnotation>,
 }
@@ -313,6 +314,7 @@ impl DirectXRendererDevices {
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
+            pipeline_shaders: directx_devices.pipeline_shaders.clone(),
             dxgi_device,
             annotation,
         })
@@ -329,6 +331,7 @@ impl DirectXRenderer {
         directx_devices: &DirectXDevices,
         disable_direct_composition: bool,
     ) -> Result<Self> {
+        let started = std::time::Instant::now();
         if disable_direct_composition {
             log::info!("Direct Composition is disabled.");
         }
@@ -339,10 +342,10 @@ impl DirectXRenderer {
 
         let resources = DirectXResources::new(&devices, 1, 1, hwnd, disable_direct_composition)
             .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectX global elements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectX render pipelines")?;
+        let globals =
+            DirectXGlobalElements::new(&devices).context("Creating DirectX global elements")?;
+        let pipelines =
+            DirectXRenderPipelines::new(&devices).context("Creating DirectX render pipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -355,7 +358,7 @@ impl DirectXRenderer {
             Some(composition)
         };
 
-        Ok(DirectXRenderer {
+        let renderer = DirectXRenderer {
             hwnd,
             atlas,
             devices: Some(devices),
@@ -374,7 +377,12 @@ impl DirectXRenderer {
             vn_snapshots: HashMap::default(),
             hdr_wanted: None,
             hdr_pipeline: None,
-        })
+        };
+        log::debug!(
+            "Created D3D11 window renderer for {hwnd:?} in {:?}",
+            started.elapsed()
+        );
+        Ok(renderer)
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -456,7 +464,7 @@ impl DirectXRenderer {
             return Ok(());
         };
         if self.hdr_pipeline.is_none() {
-            self.hdr_pipeline = Some(HdrPipeline::new(&devices.device)?);
+            self.hdr_pipeline = Some(HdrPipeline::new(devices)?);
         }
         let pipeline = self.hdr_pipeline.as_ref().context("HDR pipeline missing")?;
         let resources = self.resources.as_ref().context("resources missing")?;
@@ -572,6 +580,7 @@ impl DirectXRenderer {
     }
 
     fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        let started = std::time::Instant::now();
         let disable_direct_composition = self.direct_composition.is_none();
         crate::present_feedback::forget(self.hwnd);
 
@@ -610,10 +619,10 @@ impl DirectXRenderer {
         )
         .context("Creating DirectX resources")?;
         self.hdr_pipeline = None;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
+        let globals =
+            DirectXGlobalElements::new(&devices).context("Creating DirectXGlobalElements")?;
+        let pipelines =
+            DirectXRenderPipelines::new(&devices).context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = if disable_direct_composition {
             None
@@ -639,6 +648,11 @@ impl DirectXRenderer {
         self.direct_composition = direct_composition;
         self.vn_histories.clear();
         self.skip_draws = true;
+        log::debug!(
+            "Recreated D3D11 window renderer for {:?} in {:?}",
+            self.hwnd,
+            started.elapsed()
+        );
         Ok(())
     }
 
@@ -667,7 +681,7 @@ impl DirectXRenderer {
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
         if let Some(devices) = &self.devices {
-            self.pipelines.sync_app_effects(&devices.device);
+            self.pipelines.sync_app_effects(devices);
         }
         self.apply_hdr_output()?;
         self.pre_draw(&match background_appearance {
@@ -1015,8 +1029,9 @@ impl DirectXRenderer {
         if scene.vn_effect_draws.is_empty() || self.pipelines.effect_pipelines.is_empty() {
             return Ok(());
         }
-        let device = &self.devices.as_ref().context("devices missing")?.device;
-        self.pipelines.ensure_content_pipeline(device);
+        let devices = self.devices.as_ref().context("devices missing")?;
+        self.pipelines.ensure_content_pipeline(devices);
+        let device = &devices.device;
         let first_step = scene.effect_quads.len() + scene.vn_effect_draws.len();
         frame.quads.extend_from_slice(&scene.effect_quads);
         let mut steps = Vec::new();
@@ -2142,8 +2157,7 @@ impl DirectXResources {
 
         let (render_target, render_target_view, viewport, hdr) =
             create_resources(devices, &swap_chain, width, height, None)?;
-        set_rasterizer_state(&devices.device, &devices.device_context)
-            .context("Setting the rasterizer state")?;
+        set_rasterizer_state(devices).context("Setting the rasterizer state")?;
 
         Ok(Self {
             swap_chain,
@@ -2185,87 +2199,93 @@ impl DirectXResources {
 }
 
 impl DirectXRenderPipelines {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(devices: &DirectXRendererDevices) -> Result<Self> {
+        #[cfg(debug_assertions)]
+        devices.pipeline_shaders.lock().refresh_debug_sources(
+            &shader_resources::source_dir(),
+            &shader_resources::effects_generated_dir(),
+        );
+        let device = &devices.device;
         let shadow_pipeline = PipelineState::new(
-            device,
+            devices,
             "shadow_pipeline",
             ShaderModule::Shadow,
             4,
-            create_blend_state(device)?,
+            PipelineBlend::Alpha,
         )?;
         let quad_pipeline = PipelineState::new(
-            device,
+            devices,
             "quad_pipeline",
             ShaderModule::Quad,
             64,
-            create_blend_state(device)?,
+            PipelineBlend::Alpha,
         )?;
         let blur_downsample_pipeline = PipelineState::new(
-            device,
+            devices,
             "blur_downsample_pipeline",
             ShaderModule::BlurDownsample,
             1,
-            create_blend_state_for_replace(device)?,
+            PipelineBlend::Replace,
         )?;
         let blur_upsample_pipeline = PipelineState::new(
-            device,
+            devices,
             "blur_upsample_pipeline",
             ShaderModule::BlurUpsample,
             1,
-            create_blend_state_for_replace(device)?,
+            PipelineBlend::Replace,
         )?;
         let blur_rect_pipeline = PipelineState::new(
-            device,
+            devices,
             "blur_rect_pipeline",
             ShaderModule::BlurRect,
             8,
-            create_blend_state_for_replace(device)?,
+            PipelineBlend::Replace,
         )?;
-        let effect_pipelines = build_builtin_effect_pipelines(device);
+        let effect_pipelines = build_builtin_effect_pipelines(devices);
         let path_tile_pipeline = PipelineState::new(
-            device,
+            devices,
             "path_tile_pipeline",
             ShaderModule::PathTile,
             64,
-            create_blend_state(device)?,
+            PipelineBlend::Alpha,
         )?;
         let path_curves = VnStructuredBuffer::new(device, 256, std::mem::size_of::<PathCurve>())?;
         let path_paints = VnStructuredBuffer::new(device, 64, std::mem::size_of::<PathPaint>())?;
         let underline_pipeline = PipelineState::new(
-            device,
+            devices,
             "underline_pipeline",
             ShaderModule::Underline,
             4,
-            create_blend_state(device)?,
+            PipelineBlend::Alpha,
         )?;
         let mono_sprites = PipelineState::new(
-            device,
+            devices,
             "monochrome_sprite_pipeline",
             ShaderModule::MonochromeSprite,
             512,
-            create_blend_state(device)?,
+            PipelineBlend::Alpha,
         )?;
         let subpixel_sprites = PipelineState::new(
-            device,
+            devices,
             "subpixel_sprite_pipeline",
             ShaderModule::SubpixelSprite,
             512,
-            create_blend_state_for_subpixel_rendering(device)?,
+            PipelineBlend::Subpixel,
         )?;
         let poly_sprites = PipelineState::new(
-            device,
+            devices,
             "polychrome_sprite_pipeline",
             ShaderModule::PolychromeSprite,
             16,
-            create_blend_state(device)?,
+            PipelineBlend::Alpha,
         )?;
         // Premultiplied over premultiplied.
         let vn_layer_pipeline = PipelineState::new(
-            device,
+            devices,
             "vn_layer_pipeline",
             ShaderModule::VnLayer,
             4,
-            create_blend_state_premultiplied(device)?,
+            PipelineBlend::Premultiplied,
         )?;
         let vn_clip_segments =
             VnStructuredBuffer::new(device, 64, std::mem::size_of::<[f32; 4]>())?;
@@ -2289,23 +2309,30 @@ impl DirectXRenderPipelines {
             subpixel_sprites,
             poly_sprites,
             vn_layer_pipeline,
-            vn_plus_lighter_blend: create_blend_state_for_plus_lighter(device)?,
+            vn_plus_lighter_blend: devices
+                .pipeline_shaders
+                .lock()
+                .blend(device, PipelineBlend::PlusLighter)?,
             vn_clip_segments,
             vn_text_backgrounds,
             effect_textures: EffectTextureCache::default(),
         };
-        pipelines.sync_app_effects(device);
+        pipelines.sync_app_effects(devices);
         Ok(pipelines)
     }
 
     /// Rebuilds the app's effect pipelines after `gpui::reload_app_effects`.
-    fn sync_app_effects(&mut self, device: &ID3D11Device) {
+    fn sync_app_effects(&mut self, devices: &DirectXRendererDevices) {
         // Empty only below feature level 11, where no effect can run.
         if self.effect_pipelines.is_empty() {
             return;
         }
-        self.app_effect_pipelines
-            .sync(|effect| app_effect_pipeline(device, effect));
+        if self
+            .app_effect_pipelines
+            .sync(|effect| app_effect_pipeline(devices, effect))
+        {
+            devices.pipeline_shaders.lock().prune_app_fragments();
+        }
     }
 
     /// The pipeline `EffectQuad::effect_id` names: a built-in, then the app's.
@@ -2346,10 +2373,10 @@ impl DirectXRenderPipelines {
             .as_mut()
     }
 
-    fn ensure_content_pipeline(&mut self, device: &ID3D11Device) {
+    fn ensure_content_pipeline(&mut self, devices: &DirectXRendererDevices) {
         if self.content_pipeline.is_none() {
             self.content_pipeline = Some(
-                content_pipeline(device)
+                content_pipeline(devices)
                     .inspect_err(|error| {
                         effects_advisory(&format!(
                             "elements with an `[SkContent]` effect cannot cross-fade it — the \
@@ -2363,35 +2390,33 @@ impl DirectXRenderPipelines {
 }
 
 /// vue-native fork: `effect_id::CONTENT`, an effect layer's content as it is.
-fn content_pipeline(device: &ID3D11Device) -> Result<PipelineState<EffectQuad>> {
+fn content_pipeline(devices: &DirectXRendererDevices) -> Result<PipelineState<EffectQuad>> {
     let source = concat!(
         "#define SK_CONTENT_FRAGMENT\n",
         include_str!("effects.hlsl")
     );
-    let vertex = RawShaderBytes::new(
-        ShaderModule::Effect(EffectShader::ALL[0]),
-        ShaderTarget::Vertex,
-    )?;
-    let fragment_blob = shader_resources::compile_hlsl_source(
-        source,
-        "effects.hlsl",
-        "content_fragment\0",
-        "ps_5_0\0",
-    )?;
-    // SAFETY: the blob owns this buffer and outlives the borrow.
-    let fragment = unsafe {
-        slice::from_raw_parts(
-            fragment_blob.GetBufferPointer() as *const u8,
-            fragment_blob.GetBufferSize(),
-        )
+    let device = &devices.device;
+    let mut shaders = devices.pipeline_shaders.lock();
+    let vertex = shaders.effect_vertex(device)?;
+    let fragment = match &shaders.content_fragment {
+        Some(shader) => shader.clone(),
+        None => {
+            let shader = compile_fragment(
+                device,
+                source,
+                "effects.hlsl",
+                "content_fragment\0",
+                "ps_5_0\0",
+            )?;
+            shaders.content_fragment.insert(shader).clone()
+        }
     };
     PipelineState::from_shaders(
         device,
         "effect_content_pipeline",
-        vertex.as_bytes(),
-        fragment,
+        ShaderStages { vertex, fragment },
         8,
-        create_blend_state_premultiplied(device)?,
+        shaders.blend(device, PipelineBlend::Premultiplied)?,
     )
 }
 
@@ -2442,15 +2467,15 @@ fn create_history_texture(
     })
 }
 
-fn effect_blend_state(device: &ID3D11Device, needs_backdrop: bool) -> Result<ID3D11BlendState> {
+fn effect_blend(needs_backdrop: bool) -> PipelineBlend {
     if needs_backdrop {
         // A backdrop effect rewrites every pixel of its quad from its own
         // snapshot — the same reason blur_rect disables blending.
-        create_blend_state_for_replace(device)
+        PipelineBlend::Replace
     } else {
         // `sk_finish` outputs premultiplied colour: premultiplied over
         // premultiplied.
-        create_blend_state_premultiplied(device)
+        PipelineBlend::Premultiplied
     }
 }
 
@@ -2458,32 +2483,21 @@ fn effect_blend_state(device: &ID3D11Device, needs_backdrop: bool) -> Result<ID3
 /// release alike, since an app is not part of the Rust build. The vertex stage
 /// is the one every effect shares.
 fn app_effect_pipeline(
-    device: &ID3D11Device,
+    devices: &DirectXRendererDevices,
     effect: &gpui::AppEffect,
 ) -> Result<AppEffectPipeline> {
-    let (file, source) = effect.hlsl.get("HLSL")?;
-    let blend = effect_blend_state(device, effect.needs_backdrop)?;
-    let vertex = RawShaderBytes::new(
-        ShaderModule::Effect(EffectShader::ALL[0]),
-        ShaderTarget::Vertex,
-    )?;
-    let fragment_blob =
-        shader_resources::compile_hlsl_source(source, file, "effect_fragment\0", "ps_5_0\0")
-            .with_context(|| format!("compiling {file} failed"))?;
-    // SAFETY: the blob owns this buffer and outlives the borrow.
-    let fragment = unsafe {
-        slice::from_raw_parts(
-            fragment_blob.GetBufferPointer() as *const u8,
-            fragment_blob.GetBufferSize(),
-        )
+    let device = &devices.device;
+    let mut shaders = devices.pipeline_shaders.lock();
+    let stages = ShaderStages {
+        vertex: shaders.effect_vertex(device)?,
+        fragment: shaders.app_fragment(device, effect)?,
     };
     let shade = PipelineState::from_shaders(
         device,
         "app_effect_pipeline",
-        vertex.as_bytes(),
-        fragment,
+        stages.clone(),
         8,
-        blend,
+        shaders.blend(device, effect_blend(effect.needs_backdrop))?,
     )?;
     let history = effect
         .history
@@ -2491,10 +2505,9 @@ fn app_effect_pipeline(
             PipelineState::from_shaders(
                 device,
                 "app_effect_history_pipeline",
-                vertex.as_bytes(),
-                fragment,
+                stages,
                 8,
-                create_blend_state_for_replace(device)?,
+                shaders.blend(device, PipelineBlend::Replace)?,
             )
         })
         .transpose()?;
@@ -2506,11 +2519,13 @@ fn app_effect_pipeline(
 ///
 /// Deliberately infallible as a whole: an effect that does not build leaves a
 /// `None` and a one-shot advisory, rather than a window that never opens.
-fn build_builtin_effect_pipelines(device: &ID3D11Device) -> Vec<Option<PipelineState<EffectQuad>>> {
+fn build_builtin_effect_pipelines(
+    devices: &DirectXRendererDevices,
+) -> Vec<Option<PipelineState<EffectQuad>>> {
     // Below feature level 11 the effect fragment shaders (ps_5_0) cannot be
     // created at all, so do not even try — and say so exactly once. Everything
     // else in gpui stays at 4_1 and renders normally.
-    if unsafe { device.GetFeatureLevel() }.0 < D3D_FEATURE_LEVEL_11_0.0 {
+    if unsafe { devices.device.GetFeatureLevel() }.0 < D3D_FEATURE_LEVEL_11_0.0 {
         effects_advisory(
             "`--shading` requires a Direct3D 11 GPU (feature level 11_0); effects are disabled \
              and every other style renders normally",
@@ -2521,15 +2536,13 @@ fn build_builtin_effect_pipelines(device: &ID3D11Device) -> Vec<Option<PipelineS
     EffectShader::ALL
         .iter()
         .map(|effect| {
-            let pipeline = effect_blend_state(device, effect.needs_backdrop()).and_then(|blend| {
-                PipelineState::new(
-                    device,
-                    effect.pipeline_label(),
-                    ShaderModule::Effect(*effect),
-                    8,
-                    blend,
-                )
-            });
+            let pipeline = PipelineState::new(
+                devices,
+                effect.pipeline_label(),
+                ShaderModule::Effect(*effect),
+                8,
+                effect_blend(effect.needs_backdrop()),
+            );
             match pipeline {
                 Ok(pipeline) => Some(pipeline),
                 Err(error) => {
@@ -2637,63 +2650,52 @@ impl DirectXRenderer {
 }
 
 impl HdrPipeline {
-    fn new(device: &ID3D11Device) -> Result<Self> {
-        let compile = |entry: &str, target: &str| {
-            shader_resources::compile_hlsl_source(HDR_OUTPUT_HLSL, "hdr_output.hlsl", entry, target)
-        };
-        let vertex = compile("hdr_output_vertex\0", "vs_4_0\0")?;
-        let fragment = compile("hdr_output_fragment\0", "ps_4_0\0")?;
-        // SAFETY: a blob's pointer covers its size for its life.
-        let bytes = |blob: &ID3DBlob| unsafe {
-            slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    fn new(devices: &DirectXRendererDevices) -> Result<Self> {
+        let device = &devices.device;
+        let mut shaders = devices.pipeline_shaders.lock();
+        let stages = match &shaders.hdr {
+            Some(stages) => stages,
+            None => {
+                let blob = shader_resources::compile_hlsl_source(
+                    HDR_OUTPUT_HLSL,
+                    "hdr_output.hlsl",
+                    "hdr_output_vertex\0",
+                    "vs_4_0\0",
+                )?;
+                let vertex = create_vertex_shader(device, blob_bytes(&blob))?;
+                let fragment = compile_fragment(
+                    device,
+                    HDR_OUTPUT_HLSL,
+                    "hdr_output.hlsl",
+                    "hdr_output_fragment\0",
+                    "ps_4_0\0",
+                )?;
+                shaders.hdr.insert(ShaderStages { vertex, fragment })
+            }
         };
         Ok(Self {
-            vertex: create_vertex_shader(device, bytes(&vertex))?,
-            fragment: create_fragment_shader(device, bytes(&fragment))?,
+            vertex: stages.vertex.clone(),
+            fragment: stages.fragment.clone(),
             params: create_constant_buffer::<HdrParams>(device)?,
         })
     }
 }
 
 impl DirectXGlobalElements {
-    pub fn new(device: &ID3D11Device) -> Result<Self> {
+    pub fn new(devices: &DirectXRendererDevices) -> Result<Self> {
+        let device = &devices.device;
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
         let batch_params_buffer = create_constant_buffer::<BatchParams>(device)?;
-
-        let sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
-                AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
-        };
-
-        let clamp_sampler = unsafe {
-            let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-                MipLODBias: 0.0,
-                MaxAnisotropy: 1,
-                ComparisonFunc: D3D11_COMPARISON_ALWAYS,
-                BorderColor: [0.0; 4],
-                MinLOD: 0.0,
-                MaxLOD: D3D11_FLOAT32_MAX,
-            };
-            let mut output = None;
-            device.CreateSamplerState(&desc, Some(&mut output))?;
-            output
+        let mut shaders = devices.pipeline_shaders.lock();
+        let [sampler, clamp_sampler] = match &shaders.samplers {
+            Some(samplers) => samplers.clone(),
+            None => shaders
+                .samplers
+                .insert([
+                    create_sampler(device, D3D11_TEXTURE_ADDRESS_WRAP)?,
+                    create_sampler(device, D3D11_TEXTURE_ADDRESS_CLAMP)?,
+                ])
+                .clone(),
         };
 
         Ok(Self {
@@ -2725,6 +2727,160 @@ struct BatchParams {
 
 const _: () = assert!(std::mem::size_of::<BatchParams>() == 16);
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum PipelineBlend {
+    Alpha,
+    Premultiplied,
+    Subpixel,
+    Replace,
+    PlusLighter,
+}
+
+#[derive(Clone)]
+struct ShaderStages {
+    vertex: ID3D11VertexShader,
+    fragment: ID3D11PixelShader,
+}
+
+#[derive(Default)]
+pub(crate) struct PipelineShaders {
+    modules: HashMap<ShaderModule, ShaderStages>,
+    #[cfg(debug_assertions)]
+    debug_sources: HashMap<shader_resources::ShaderFile, Vec<u8>>,
+    blends: HashMap<PipelineBlend, ID3D11BlendState>,
+    samplers: Option<[Option<ID3D11SamplerState>; 2]>,
+    rasterizer: Option<ID3D11RasterizerState>,
+    effect_vertex: Option<ID3D11VertexShader>,
+    content_fragment: Option<ID3D11PixelShader>,
+    hdr: Option<ShaderStages>,
+    app_fragments: HashMap<String, (AppEffectSource, ID3D11PixelShader)>,
+    app_generation: u64,
+}
+
+impl PipelineShaders {
+    #[cfg(debug_assertions)]
+    fn refresh_debug_sources(&mut self, src: &std::path::Path, effects: &std::path::Path) {
+        use shader_resources::ShaderFile;
+        let files = [ShaderFile::Core, ShaderFile::EffectVertex]
+            .into_iter()
+            .chain(EffectShader::ALL.map(ShaderFile::EffectFragment));
+        for file in files {
+            let source = shader_resources::preprocessed_source(&file.path(src, effects));
+            if let Ok(source) = source {
+                if self.debug_sources.get(&file) == Some(&source) {
+                    continue;
+                }
+                self.debug_sources.insert(file, source);
+            } else {
+                // Let the compiler report missing or broken sources on the next build.
+                self.debug_sources.remove(&file);
+            }
+            self.modules.retain(|module, _| {
+                module.file(ShaderTarget::Vertex) != file
+                    && module.file(ShaderTarget::Fragment) != file
+            });
+            if file == ShaderFile::EffectVertex {
+                self.effect_vertex = None;
+            }
+        }
+    }
+
+    fn blend(&mut self, device: &ID3D11Device, mode: PipelineBlend) -> Result<ID3D11BlendState> {
+        if let Some(state) = self.blends.get(&mode) {
+            return Ok(state.clone());
+        }
+        let state = match mode {
+            PipelineBlend::Alpha => create_blend_state(device),
+            PipelineBlend::Premultiplied => create_blend_state_premultiplied(device),
+            PipelineBlend::Subpixel => create_blend_state_for_subpixel_rendering(device),
+            PipelineBlend::Replace => create_blend_state_for_replace(device),
+            PipelineBlend::PlusLighter => create_blend_state_for_plus_lighter(device),
+        }?;
+        self.blends.insert(mode, state.clone());
+        Ok(state)
+    }
+
+    fn effect_vertex(&mut self, device: &ID3D11Device) -> Result<ID3D11VertexShader> {
+        if let Some(vertex) = &self.effect_vertex {
+            return Ok(vertex.clone());
+        }
+        let bytes = RawShaderBytes::new(
+            ShaderModule::Effect(EffectShader::ALL[0]),
+            ShaderTarget::Vertex,
+        )?;
+        let vertex = create_vertex_shader(device, bytes.as_bytes())?;
+        Ok(self.effect_vertex.insert(vertex).clone())
+    }
+
+    fn module(&mut self, device: &ID3D11Device, module: ShaderModule) -> Result<ShaderStages> {
+        if let Some(stages) = self.modules.get(&module) {
+            return Ok(stages.clone());
+        }
+        let vertex = if matches!(module, ShaderModule::Effect(_)) {
+            self.effect_vertex(device)?
+        } else {
+            let bytes = RawShaderBytes::new(module, ShaderTarget::Vertex)?;
+            create_vertex_shader(device, bytes.as_bytes())?
+        };
+        let bytes = RawShaderBytes::new(module, ShaderTarget::Fragment)?;
+        let fragment = create_fragment_shader(device, bytes.as_bytes())?;
+        let stages = ShaderStages { vertex, fragment };
+        self.modules.insert(module, stages.clone());
+        Ok(stages)
+    }
+
+    fn prune_app_fragments(&mut self) {
+        let generation = app_effects_generation();
+        if self.app_generation == generation {
+            return;
+        }
+        self.app_generation = generation;
+        let mut previous = std::mem::take(&mut self.app_fragments);
+        let Some(app) = app_effects() else { return };
+        for effect in app.effects() {
+            if let Some((name, cached)) = previous.remove_entry(&effect.name)
+                && cached.0 == effect.hlsl
+            {
+                self.app_fragments.insert(name, cached);
+            }
+        }
+    }
+
+    fn app_fragment(
+        &mut self,
+        device: &ID3D11Device,
+        effect: &AppEffect,
+    ) -> Result<ID3D11PixelShader> {
+        if let Some((hlsl, shader)) = self.app_fragments.get(&effect.name)
+            && *hlsl == effect.hlsl
+        {
+            return Ok(shader.clone());
+        }
+        let (file, source) = effect.hlsl.get("HLSL")?;
+        let shader = compile_fragment(device, source, file, "effect_fragment\0", "ps_5_0\0")
+            .with_context(|| format!("compiling {file} failed"))?;
+        self.app_fragments
+            .insert(effect.name.clone(), (effect.hlsl.clone(), shader.clone()));
+        Ok(shader)
+    }
+}
+
+fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: a compiler blob owns its bytecode for the duration of the borrow.
+    unsafe { slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()) }
+}
+
+fn compile_fragment(
+    device: &ID3D11Device,
+    source: &str,
+    file: &str,
+    entry: &str,
+    target: &str,
+) -> Result<ID3D11PixelShader> {
+    let blob = shader_resources::compile_hlsl_source(source, file, entry, target)?;
+    create_fragment_shader(device, blob_bytes(&blob))
+}
+
 struct PipelineState<T> {
     label: &'static str,
     vertex: ID3D11VertexShader,
@@ -2738,45 +2894,37 @@ struct PipelineState<T> {
 
 impl<T> PipelineState<T> {
     fn new(
-        device: &ID3D11Device,
+        devices: &DirectXRendererDevices,
         label: &'static str,
         shader_module: ShaderModule,
         buffer_size: usize,
-        blend_state: ID3D11BlendState,
+        blend: PipelineBlend,
     ) -> Result<Self> {
-        let vertex = RawShaderBytes::new(shader_module, ShaderTarget::Vertex)?;
-        let fragment = RawShaderBytes::new(shader_module, ShaderTarget::Fragment)?;
+        let device = &devices.device;
+        let mut shaders = devices.pipeline_shaders.lock();
         Self::from_shaders(
             device,
             label,
-            vertex.as_bytes(),
-            fragment.as_bytes(),
+            shaders.module(device, shader_module)?,
             buffer_size,
-            blend_state,
+            shaders.blend(device, blend)?,
         )
     }
 
-    /// The half of [`Self::new`] that does not care where the bytecode came
-    /// from. An app-supplied `--shading` effect has no `ShaderModule` — its
-    /// fragment stage is HLSL compiled at startup from `gpui::app_effects` — so
-    /// it enters here instead.
     fn from_shaders(
         device: &ID3D11Device,
         label: &'static str,
-        vertex_bytes: &[u8],
-        fragment_bytes: &[u8],
+        stages: ShaderStages,
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
-        let vertex = create_vertex_shader(device, vertex_bytes)?;
-        let fragment = create_fragment_shader(device, fragment_bytes)?;
         let buffer = create_buffer(device, std::mem::size_of::<T>(), buffer_size)?;
         let view = create_buffer_view(device, &buffer)?;
 
         Ok(PipelineState {
             label,
-            vertex,
-            fragment,
+            vertex: stages.vertex,
+            fragment: stages.fragment,
             buffer,
             buffer_size,
             view,
@@ -3314,7 +3462,20 @@ fn create_blur_texture(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn set_rasterizer_state(devices: &DirectXRendererDevices) -> Result<()> {
+    let mut shaders = devices.pipeline_shaders.lock();
+    if shaders.rasterizer.is_none() {
+        shaders.rasterizer = Some(create_rasterizer_state(&devices.device)?);
+    }
+    unsafe {
+        devices
+            .device_context
+            .RSSetState(shaders.rasterizer.as_ref())
+    };
+    Ok(())
+}
+
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -3327,13 +3488,30 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
-        let mut state = None;
-        device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
+    let mut state = None;
+    unsafe { device.CreateRasterizerState(&desc, Some(&mut state))? };
+    state.context("Creating rasterizer state")
+}
+
+fn create_sampler(
+    device: &ID3D11Device,
+    address: D3D11_TEXTURE_ADDRESS_MODE,
+) -> Result<Option<ID3D11SamplerState>> {
+    let desc = D3D11_SAMPLER_DESC {
+        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: address,
+        AddressV: address,
+        AddressW: address,
+        MipLODBias: 0.0,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D11_COMPARISON_ALWAYS,
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: D3D11_FLOAT32_MAX,
     };
-    unsafe { device_context.RSSetState(&rasterizer_state) };
-    Ok(())
+    let mut state = None;
+    unsafe { device.CreateSamplerState(&desc, Some(&mut state))? };
+    Ok(state)
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ns-d3d11-d3d11_blend_desc
@@ -3624,7 +3802,7 @@ pub(crate) mod shader_resources {
         core::PCSTR,
     };
 
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     pub(crate) enum ShaderModule {
         Quad,
         Shadow,
@@ -3655,7 +3833,7 @@ pub(crate) mod shader_resources {
     /// The built-in effects, in `gpui::effect_id` order. That numbering is the
     /// contract between this table, `gpui::effect_id` and the CSS registry in
     /// `crates/sk-effects` — all three have to agree.
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     pub(crate) enum EffectShader {
         Frost,
         Noise,
@@ -3714,6 +3892,34 @@ pub(crate) mod shader_resources {
             return std::path::PathBuf::from(dir);
         }
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("effects")
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn source_dir() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    }
+
+    #[cfg(debug_assertions)]
+    #[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+    pub(super) enum ShaderFile {
+        Core,
+        EffectVertex,
+        EffectFragment(EffectShader),
+    }
+
+    #[cfg(debug_assertions)]
+    impl ShaderFile {
+        pub(super) fn path(
+            self,
+            src: &std::path::Path,
+            effects: &std::path::Path,
+        ) -> std::path::PathBuf {
+            match self {
+                Self::Core => src.join("shaders.hlsl"),
+                Self::EffectVertex => src.join("effects.hlsl"),
+                Self::EffectFragment(effect) => effects.join(format!("{}.hlsl", effect.name())),
+            }
+        }
     }
 
     fn compile_flags() -> u32 {
@@ -3779,6 +3985,40 @@ pub(crate) mod shader_resources {
         compile_blob.context("D3DCompile returned no bytecode")
     }
 
+    #[cfg(debug_assertions)]
+    fn standard_file_include() -> windows::Win32::Graphics::Direct3D::ID3DInclude {
+        use windows::Win32::Graphics::{
+            Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
+        };
+        use windows::core::Interface;
+
+        // SAFETY: fxc recognizes this sentinel in the include-handler argument.
+        unsafe { ID3DInclude::from_raw(D3D_COMPILE_STANDARD_FILE_INCLUDE as usize as _) }
+    }
+
+    #[cfg(debug_assertions)]
+    pub(super) fn preprocessed_source(path: &std::path::Path) -> Result<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DPreprocess;
+
+        let path = dunce::canonicalize(path)?;
+        let source = std::fs::read(&path)?;
+        let name = std::ffi::CString::new(path.to_str().context("shader path is not UTF-8")?)?;
+        let mut output = None;
+        // SAFETY: the source and its filename live through preprocessing and the compiler owns the output.
+        unsafe {
+            D3DPreprocess(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR(name.as_ptr().cast()),
+                None,
+                &standard_file_include(),
+                &mut output,
+                None,
+            )?;
+        }
+        Ok(super::blob_bytes(&output.context("D3DPreprocess returned no source")?).to_vec())
+    }
+
     /// Compiles one HLSL file at runtime, resolving its `#include`s beside it:
     /// the debug build's hot-reload path for gpui's own shaders.
     #[cfg(debug_assertions)]
@@ -3788,10 +4028,7 @@ pub(crate) mod shader_resources {
         target: &str,
     ) -> Result<ID3DBlob> {
         unsafe {
-            use windows::Win32::Graphics::{
-                Direct3D::{Fxc::D3DCompileFromFile, ID3DInclude},
-                Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
-            };
+            use windows::Win32::Graphics::Direct3D::Fxc::D3DCompileFromFile;
             use windows::core::HSTRING;
 
             let path = path
@@ -3800,15 +4037,10 @@ pub(crate) mod shader_resources {
             let mut compile_blob = None;
             let mut error_blob = None;
 
-            // really dirty trick because winapi bindings are unhappy otherwise
-            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
-                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
-            );
-
             let result = D3DCompileFromFile(
                 &HSTRING::from(path.to_str().context("shader path is not UTF-8")?),
                 None,
-                include_handler,
+                &standard_file_include(),
                 PCSTR::from_raw(entry.as_ptr()),
                 PCSTR::from_raw(target.as_ptr()),
                 compile_flags(),
@@ -3938,23 +4170,15 @@ pub(crate) mod shader_resources {
             // `ps_5_0`/`vs_5_0` for effects, `4_1` for every core shader
             // (owner decision 1 — the D3D11 requirement then exists only for
             // apps that actually use `--shading`).
-            let (shader_path, entry, target) = match entry {
-                ShaderModule::Effect(effect) => match target {
-                    ShaderTarget::Vertex => (
-                        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                            .join("src/effects.hlsl"),
-                        "effect_vertex\0".to_string(),
-                        "vs_5_0\0",
-                    ),
-                    ShaderTarget::Fragment => (
-                        super::shader_resources::effects_generated_dir()
-                            .join(format!("{}.hlsl", effect.name())),
-                        "effect_fragment\0".to_string(),
-                        "ps_5_0\0",
-                    ),
+            let shader_path = entry
+                .file(target)
+                .path(&source_dir(), &effects_generated_dir());
+            let (entry, target) = match entry {
+                ShaderModule::Effect(_) => match target {
+                    ShaderTarget::Vertex => ("effect_vertex\0".to_string(), "vs_5_0\0"),
+                    ShaderTarget::Fragment => ("effect_fragment\0".to_string(), "ps_5_0\0"),
                 },
                 _ => (
-                    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/shaders.hlsl"),
                     format!(
                         "{}_{}\0",
                         entry.as_str(),
@@ -3984,6 +4208,16 @@ pub(crate) mod shader_resources {
 
     #[cfg(debug_assertions)]
     impl ShaderModule {
+        pub(super) fn file(self, target: ShaderTarget) -> ShaderFile {
+            match (self, target) {
+                (Self::Effect(_), ShaderTarget::Vertex) => ShaderFile::EffectVertex,
+                (Self::Effect(effect), ShaderTarget::Fragment) => {
+                    ShaderFile::EffectFragment(effect)
+                }
+                _ => ShaderFile::Core,
+            }
+        }
+
         /// The `shaders.hlsl` entry-point PREFIX. Effects do not have one —
         /// their entry points are fixed (`effect_vertex`/`effect_fragment`) and
         /// live in different files — so this is unreachable for them.
@@ -4041,6 +4275,85 @@ mod app_effect_tests {
             compile_hlsl_source(source, "effects.hlsl", "effect_vertex\0", vertex)?;
             compile_hlsl_source(source, "effects.hlsl", "content_fragment\0", fragment)?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+
+    #[cfg(debug_assertions)]
+    #[::core::prelude::v1::test]
+    fn new_windows_invalidate_only_shaders_whose_debug_sources_changed() -> Result<()> {
+        use std::fs;
+
+        let src = std::env::temp_dir().join(format!("gpui-shaders-{:016x}", rand::random::<u64>()));
+        fs::create_dir(&src)?;
+        let _cleanup = gpui_util::defer(|| {
+            let _ = fs::remove_dir_all(&src);
+        });
+        let effects = src.join("generated");
+        fs::create_dir(&effects)?;
+        fs::write(src.join("shaders.hlsl"), "#include \"alpha.hlsl\"\n")?;
+        fs::write(src.join("alpha.hlsl"), "float alpha = 1;\n")?;
+        fs::write(src.join("effects.hlsl"), "float vertex;\n")?;
+        for effect in EffectShader::ALL {
+            fs::write(
+                effects.join(format!("{}.hlsl", effect.name())),
+                "float fragment;\n",
+            )?;
+        }
+
+        let device = DirectXDevices::warp_for_test()?.device;
+        let mut shaders = PipelineShaders::default();
+        let frost = ShaderModule::Effect(EffectShader::Frost);
+        let glow = ShaderModule::Effect(EffectShader::Glow);
+        shaders.refresh_debug_sources(&src, &effects);
+        for module in [ShaderModule::Quad, frost, glow] {
+            shaders.module(&device, module)?;
+        }
+        shaders.refresh_debug_sources(&src, &effects);
+        assert_eq!(shaders.modules.len(), 3);
+
+        fs::write(src.join("alpha.hlsl"), "float alpha = 2;\n")?;
+        fs::write(effects.join("frost.hlsl"), "float updated;\n")?;
+        shaders.refresh_debug_sources(&src, &effects);
+        assert_eq!(shaders.modules.len(), 1);
+        assert!(shaders.modules.contains_key(&glow));
+        assert!(shaders.effect_vertex.is_some());
+
+        fs::write(src.join("effects.hlsl"), "float changed;\n")?;
+        shaders.refresh_debug_sources(&src, &effects);
+        assert!(shaders.modules.is_empty());
+        assert!(shaders.effect_vertex.is_none());
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
+    fn windows_share_shaders_but_have_their_own_instance_buffers() -> Result<()> {
+        let generation = DirectXDevices::warp_for_test()?;
+        let window_pipeline = |devices: &DirectXDevices| {
+            let window = DirectXRendererDevices::new(devices, true)?;
+            PipelineState::<Quad>::new(&window, "quad", ShaderModule::Quad, 1, PipelineBlend::Alpha)
+        };
+        let first = window_pipeline(&generation)?;
+        assert_eq!(
+            generation.pipeline_shaders.lock().modules[&ShaderModule::Quad].fragment,
+            first.fragment
+        );
+        let second = window_pipeline(&generation.clone())?;
+        assert_eq!(first.vertex, second.vertex);
+        assert_eq!(first.fragment, second.fragment);
+        assert_eq!(first.blend_state, second.blend_state);
+        assert_ne!(first.buffer, second.buffer);
+        assert_ne!(first.view, second.view);
+
+        let recovered = DirectXDevices::warp_for_test()?;
+        assert!(recovered.pipeline_shaders.lock().modules.is_empty());
+        let third = window_pipeline(&recovered)?;
+        assert_ne!(first.vertex, third.vertex);
+        assert_ne!(first.fragment, third.fragment);
         Ok(())
     }
 }
@@ -4222,8 +4535,8 @@ pub(crate) mod effect_layer_tests {
             Ok(DirectXRenderer {
                 hwnd: crate::HWND(std::ptr::null_mut()),
                 atlas: Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context)),
-                globals: DirectXGlobalElements::new(&devices.device)?,
-                pipelines: DirectXRenderPipelines::new(&devices.device)?,
+                globals: DirectXGlobalElements::new(&devices)?,
+                pipelines: DirectXRenderPipelines::new(&devices)?,
                 devices: Some(devices),
                 resources: Some(resources),
                 direct_composition: None,

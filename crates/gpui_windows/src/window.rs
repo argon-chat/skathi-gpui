@@ -77,6 +77,7 @@ pub struct WindowsWindowState {
     pub force_render_pending: Cell<bool>,
 
     pub click_state: ClickState,
+    pub(crate) mouse_press: crate::mouse::MousePressState,
     pub current_cursor: Cell<Option<HCURSOR>>,
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub cursor_visible: Arc<AtomicBool>,
@@ -103,7 +104,8 @@ pub struct WindowsWindowState {
 
 pub(crate) struct WindowsWindowInner {
     hwnd: HWND,
-    pub(crate) document_drag: RefCell<Option<(PlatformDragData, Box<dyn FnOnce(DropOperation)>)>>,
+    pub(crate) document_drag:
+        RefCell<Option<(crate::drag_source::DragData, Box<dyn FnOnce(DropOperation)>)>>,
     pub(crate) window_move_pending: Cell<bool>,
     pub(crate) size_move_loop: Cell<bool>,
     pub(crate) dialog_owner: Rc<crate::dialog::DialogOwner>,
@@ -112,6 +114,7 @@ pub(crate) struct WindowsWindowInner {
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) hide_title_bar: bool,
+    pub(crate) is_popup: bool,
     pub(crate) is_movable: bool,
     pub(crate) is_resizable: bool,
     pub(crate) is_minimizable: bool,
@@ -202,6 +205,7 @@ impl WindowsWindowState {
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
             click_state,
+            mouse_press: Default::default(),
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
@@ -321,6 +325,7 @@ impl WindowsWindowInner {
             state,
             handle: context.handle,
             hide_title_bar: context.hide_title_bar,
+            is_popup: context.is_popup,
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -433,7 +438,7 @@ impl WindowsWindowInner {
 #[derive(Default)]
 pub(crate) struct Callbacks {
     pub(crate) request_frame: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
-    pub(crate) input: Cell<Option<Box<dyn FnMut(PlatformInput) -> DispatchEventResult>>>,
+    pub(crate) input: crate::mouse::WindowInput,
     pub(crate) active_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
     pub(crate) visibility_change: Cell<Option<Box<dyn FnMut(WindowVisibility)>>>,
     pub(crate) hovered_status_change: Cell<Option<Box<dyn FnMut(bool)>>>,
@@ -452,6 +457,7 @@ struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
     hide_title_bar: bool,
+    is_popup: bool,
     display: WindowsDisplay,
     is_movable: bool,
     is_resizable: bool,
@@ -473,6 +479,32 @@ struct WindowCreateContext {
 }
 
 impl WindowsWindow {
+    fn queue_drag(
+        &self,
+        data: crate::drag_source::DragData,
+        done: Box<dyn FnOnce(DropOperation)>,
+    ) -> bool {
+        if !self.can_start_document_drag() {
+            return false;
+        }
+        self.document_drag.replace(Some((data, done)));
+        // OLE's nested loop may dispatch a drop back to this window.
+        if unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                crate::events::WM_GPUI_DOCUMENT_DRAG,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        }
+        .is_err()
+        {
+            self.document_drag.take();
+            return false;
+        }
+        true
+    }
+
     fn vn_composition_committed(&self) {
         let callbacks = &self.state.callbacks.vn_composition_committed;
         if let Some(mut callback) = callbacks.take() {
@@ -597,6 +629,7 @@ impl WindowsWindow {
             inner: None,
             handle,
             hide_title_bar,
+            is_popup: params.kind == WindowKind::PopUp,
             display,
             is_movable: params.is_movable,
             is_resizable: params.is_resizable,
@@ -690,6 +723,7 @@ impl rwh::HasDisplayHandle for WindowsWindow {
 
 impl Drop for WindowsWindow {
     fn drop(&mut self) {
+        self.0.state.callbacks.input.take();
         if let Some((_, done)) = self.document_drag.take() {
             done(DropOperation::None);
         }
@@ -697,7 +731,6 @@ impl Drop for WindowsWindow {
         // gpui has let go of the window: what destroying it reports has nothing to notify.
         let callbacks = &self.0.state.callbacks;
         callbacks.request_frame.take();
-        callbacks.input.take();
         callbacks.active_status_change.take();
         callbacks.visibility_change.take();
         callbacks.hovered_status_change.take();
@@ -724,10 +757,45 @@ impl Drop for WindowsWindow {
 }
 
 impl PlatformWindow for WindowsWindow {
-    fn can_start_document_drag(&self) -> bool {
+    fn is_external_drag_point_covered(&self, position: Point<Pixels>) -> bool {
+        let scale = self.scale_factor();
+        let mut at = POINT {
+            x: (f32::from(position.x) * scale).round() as i32,
+            y: (f32::from(position.y) * scale).round() as i32,
+        };
         unsafe {
-            GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 && self.document_drag.borrow().is_none()
+            ClientToScreen(self.hwnd, &mut at).as_bool()
+                && GetAncestor(WindowFromPoint(at), GA_ROOT) != self.hwnd
         }
+    }
+
+    fn can_start_external_drag(&self) -> bool {
+        self.can_start_document_drag()
+    }
+
+    fn start_external_drag(&self, payload: &ExternalDragPayload) -> bool {
+        let ExternalDragPayload::Files(paths) = payload;
+        if paths.entries().is_empty() {
+            return false;
+        }
+        let window = Rc::downgrade(&self.0);
+        self.queue_drag(
+            crate::drag_source::DragData::Files(paths.clone()),
+            Box::new(move |_| {
+                if let Some(window) = window.upgrade()
+                    && let Some(mut input) = window.state.callbacks.input.take()
+                {
+                    input(PlatformInput::FileDrop(FileDropEvent::Ended));
+                    window.state.callbacks.input.set(Some(input));
+                }
+            }),
+        )
+    }
+
+    fn can_start_document_drag(&self) -> bool {
+        crate::mouse::primary_button_down()
+            && self.document_drag.borrow().is_none()
+            && !self.size_move_loop.get()
     }
 
     fn start_document_drag(
@@ -735,26 +803,7 @@ impl PlatformWindow for WindowsWindow {
         data: PlatformDragData,
         done: Box<dyn FnOnce(DropOperation)>,
     ) -> bool {
-        if data.allowed == 0 || !self.can_start_document_drag() {
-            return false;
-        }
-        self.document_drag.replace(Some((data, done)));
-        // Enter OLE once the mouse dispatch has released gpui's input callback.
-        // Its nested message loop can then deliver the source window's own drops.
-        if unsafe {
-            PostMessageW(
-                Some(self.hwnd),
-                crate::events::WM_GPUI_DOCUMENT_DRAG,
-                WPARAM(0),
-                LPARAM(0),
-            )
-        }
-        .is_err()
-        {
-            self.document_drag.take();
-            return false;
-        }
-        true
+        data.allowed != 0 && self.queue_drag(crate::drag_source::DragData::Document(data), done)
     }
 
     fn start_window_move(&self) {
