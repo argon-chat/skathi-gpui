@@ -1,6 +1,9 @@
 use std::cell::Cell;
 
-use gpui::{MouseButton, NavigationDirection, Pixels, Point, Size};
+use gpui::{
+    DispatchEventResult, MouseButton, MouseUpEvent, NavigationDirection, Pixels, PlatformInput,
+    Point, Size, point, px,
+};
 use windows::Win32::{
     System::SystemServices::*,
     UI::{
@@ -45,6 +48,46 @@ pub(super) fn button_flag(button: MouseButton) -> MODIFIERKEYS_FLAGS {
     }
 }
 
+type InputCallback = Box<dyn FnMut(PlatformInput) -> DispatchEventResult>;
+
+#[derive(Default)]
+pub(super) struct WindowInput {
+    callback: Cell<Option<InputCallback>>,
+    cancelled: Cell<MODIFIERKEYS_FLAGS>,
+}
+
+impl WindowInput {
+    pub(super) fn take(&self) -> Option<InputCallback> {
+        self.callback.take()
+    }
+
+    pub(super) fn set(&self, mut callback: Option<InputCallback>) {
+        if let Some(input) = &mut callback {
+            // A cancellation handler can itself cause another capture change.
+            while self.cancelled.get().0 != 0 {
+                for button in pressed_buttons(self.cancelled.take()) {
+                    input(PlatformInput::MouseUp(MouseUpEvent {
+                        button,
+                        position: point(px(-1_000_000.), px(-1_000_000.)),
+                        modifiers: crate::events::current_modifiers(),
+                        click_count: 0,
+                    }));
+                }
+            }
+        }
+        self.callback.set(callback);
+    }
+
+    pub(super) fn cancel_buttons(&self, buttons: MODIFIERKEYS_FLAGS) {
+        if buttons.0 != 0 {
+            self.cancelled.set(self.cancelled.get() | buttons);
+            if let Some(input) = self.take() {
+                self.set(Some(input));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum Activation {
     #[default]
@@ -60,7 +103,6 @@ enum Activation {
 #[derive(Default)]
 pub(super) struct MousePressState {
     down: Cell<MODIFIERKEYS_FLAGS>,
-    pub(super) cancelled: Cell<MODIFIERKEYS_FLAGS>,
     activation: Cell<Activation>,
 }
 
@@ -119,22 +161,18 @@ impl MousePressState {
         self.down.get().0 != 0
     }
 
-    pub(super) fn reconcile(&self, held: MODIFIERKEYS_FLAGS) -> bool {
+    pub(super) fn reconcile(&self, held: MODIFIERKEYS_FLAGS) -> MODIFIERKEYS_FLAGS {
         let missed = self.down.get() & !held;
-        if missed.0 == 0 {
-            return false;
-        }
         self.down.set(self.down.get() & held);
-        self.cancelled.set(self.cancelled.get() | missed);
         if missed.contains(MK_LBUTTON) && self.tracking_background_press() {
             self.clear_activation();
         }
-        true
+        missed
     }
 
-    pub(super) fn capture_lost(&self) {
-        self.cancelled.set(self.cancelled.get() | self.down.take());
+    pub(super) fn capture_lost(&self) -> MODIFIERKEYS_FLAGS {
         self.clear_activation();
+        self.down.take()
     }
 
     pub(super) fn clear_activation(&self) {
@@ -146,6 +184,7 @@ impl MousePressState {
 mod tests {
     use super::*;
     use gpui::{point, px};
+    use std::{cell::RefCell, rc::Rc};
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, WM_MBUTTONDOWN, WM_RBUTTONDOWN};
 
     #[test]
@@ -192,6 +231,48 @@ mod tests {
     }
 
     #[test]
+    fn restoring_input_delivers_capture_loss_and_reentrant_cancellations_once() {
+        let input = Rc::new(WindowInput::default());
+        let presses = Rc::new(MousePressState::default());
+        let received = Rc::new(RefCell::new(Vec::new()));
+        input.set(Some(Box::new({
+            let input = Rc::downgrade(&input);
+            let presses = presses.clone();
+            let received = received.clone();
+            move |event| {
+                let PlatformInput::MouseUp(up) = event else {
+                    panic!("expected release")
+                };
+                assert_eq!(up.click_count, 0);
+                assert!(up.position.x < px(0.) && up.position.y < px(0.));
+                received.borrow_mut().push(up.button);
+                if up.button == MouseButton::Left {
+                    presses.press(MouseButton::Middle, Point::default());
+                    input
+                        .upgrade()
+                        .unwrap()
+                        .cancel_buttons(presses.capture_lost());
+                }
+                DispatchEventResult::default()
+            }
+        })));
+        presses.press(MouseButton::Left, Point::default());
+        let borrowed = input.take().unwrap();
+        input.cancel_buttons(presses.capture_lost());
+        assert!(received.borrow().is_empty());
+        input.set(Some(borrowed));
+        assert_eq!(*received.borrow(), [MouseButton::Left, MouseButton::Middle]);
+
+        presses.press(MouseButton::Right, Point::default());
+        input.cancel_buttons(presses.capture_lost());
+        input.set(input.take());
+        assert_eq!(
+            *received.borrow(),
+            [MouseButton::Left, MouseButton::Middle, MouseButton::Right]
+        );
+    }
+
+    #[test]
     fn capture_loss_cancels_each_held_button_once_and_disarms_activation() {
         let state = MousePressState::default();
         let at = Point::default();
@@ -201,10 +282,9 @@ mod tests {
         }
         state.release(MouseButton::Middle, at);
         assert!(state.any_down());
-        state.capture_lost();
+        let cancelled: Vec<_> = pressed_buttons(state.capture_lost()).collect();
         assert!(!state.any_down());
         assert!(!state.release(MouseButton::Left, at));
-        let cancelled: Vec<_> = pressed_buttons(state.cancelled.take()).collect();
         assert_eq!(
             cancelled,
             [
@@ -214,8 +294,7 @@ mod tests {
                 MouseButton::Navigate(NavigationDirection::Forward),
             ]
         );
-        state.capture_lost();
-        assert_eq!(state.cancelled.get().0, 0);
+        assert_eq!(state.capture_lost().0, 0);
     }
 
     #[test]
@@ -225,10 +304,8 @@ mod tests {
         state.mouse_activate(false, HTCLIENT, WM_LBUTTONDOWN);
         state.press(MouseButton::Left, at);
         state.press(MouseButton::Middle, at);
-        assert!(!state.reconcile(MK_LBUTTON | MK_MBUTTON));
-
-        assert!(state.reconcile(MK_MBUTTON));
-        assert_eq!(state.cancelled.take(), MK_LBUTTON);
+        assert_eq!(state.reconcile(MK_LBUTTON | MK_MBUTTON).0, 0);
+        assert_eq!(state.reconcile(MK_MBUTTON), MK_LBUTTON);
         state.press(MouseButton::Right, at);
         state.release(MouseButton::Middle, at);
         assert!(state.any_down());

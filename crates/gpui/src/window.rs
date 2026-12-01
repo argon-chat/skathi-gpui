@@ -3036,6 +3036,12 @@ impl Window {
                         cx.foreground_executor()
                             .clone()
                             .spawn(async move {
+                                // A native modal loop can pump the executor before the App borrow ends.
+                                while cx.app.upgrade().is_some_and(|app| app.is_borrowed()) {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(16))
+                                        .await;
+                                }
                                 let _ = handle.update(&mut cx, |_, window, cx| {
                                     window.dispatch_cancelled_releases(&pending, cx);
                                 });
@@ -15919,20 +15925,32 @@ mod tests {
     fn cancelled_release_disarms_click_and_drag(cx: &mut TestAppContext) {
         use crate::VisualContext as _;
 
-        struct Target(usize);
+        #[derive(Default)]
+        struct Target {
+            clicks: usize,
+            cancellations: usize,
+        }
 
         impl Render for Target {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 div()
                     .id("target")
                     .size_full()
-                    .on_click(cx.listener(|target, _, _, _| target.0 += 1))
+                    .on_click(cx.listener(|target, _, _, _| target.clicks += 1))
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|target, up: &MouseUpEvent, _, _| {
+                            if up.click_count == 0 {
+                                target.cancellations += 1;
+                            }
+                        }),
+                    )
                     .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
                     .on_drop(|_: &(), _, _| panic!("cancelled drag was dropped"))
             }
         }
 
-        let (target, cx) = cx.add_window_view(|_, _| Target(0));
+        let (target, cx) = cx.add_window_view(|_, _| Target::default());
         let at = point(px(10.), px(10.));
         let moved = point(px(40.), px(10.));
         let cancelled = MouseUpEvent {
@@ -15942,13 +15960,18 @@ mod tests {
         };
         cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
         let mut platform_window = cx.test_window(cx.window_handle());
+        let executor = cx.executor();
         cx.update(|_, _| {
             platform_window.simulate_input(PlatformInput::MouseUp(cancelled.clone()));
+            executor.run_until_parked();
         });
+        executor.advance_clock(Duration::from_millis(16));
+        executor.run_until_parked();
+        cx.update(|_, cx| assert_eq!(target.read(cx).cancellations, 1));
         cx.simulate_mouse_move(moved, None, Default::default());
         cx.update(|_, cx| {
             assert!(!cx.has_active_drag());
-            assert_eq!(target.read(cx).0, 0);
+            assert_eq!(target.read(cx).clicks, 0);
         });
         cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
         cx.simulate_mouse_move(moved, MouseButton::Left, Default::default());
@@ -15956,7 +15979,7 @@ mod tests {
         cx.simulate_event(cancelled);
         cx.update(|_, cx| assert!(!cx.has_active_drag()));
         cx.simulate_click(at, Default::default());
-        cx.update(|_, cx| assert_eq!(target.read(cx).0, 1));
+        cx.update(|_, cx| assert_eq!(target.read(cx).clicks, 1));
     }
 
     #[gpui::test]

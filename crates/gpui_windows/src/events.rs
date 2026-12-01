@@ -305,8 +305,6 @@ impl WindowsWindowInner {
             | WM_GPUI_INPUT_PANE => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
-        // Capture can be lost inside an input callback. Deliver its releases once dispatch unwinds.
-        self.dispatch_cancelled_mouse_ups();
         if let Some(n) = handled {
             LRESULT(n)
         } else {
@@ -1094,28 +1092,11 @@ impl WindowsWindowInner {
             let owner_thread = unsafe { GetWindowThreadProcessId(new_owner, None) };
             let this_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
             if owner_thread != 0 && owner_thread != this_thread {
-                self.state.mouse_press.capture_lost();
+                let cancelled = self.state.mouse_press.capture_lost();
+                self.state.callbacks.input.cancel_buttons(cancelled);
             }
         }
         Some(0)
-    }
-
-    fn dispatch_cancelled_mouse_ups(&self) {
-        let cancelled = &self.state.mouse_press.cancelled;
-        if cancelled.get().0 == 0 {
-            return;
-        }
-        if let Some(mut input) = self.state.callbacks.input.take() {
-            for button in crate::mouse::pressed_buttons(cancelled.take()) {
-                input(PlatformInput::MouseUp(MouseUpEvent {
-                    button,
-                    position: point(px(-1_000_000.), px(-1_000_000.)),
-                    modifiers: current_modifiers(),
-                    click_count: 0,
-                }));
-            }
-            self.state.callbacks.input.set(Some(input));
-        }
     }
 
     fn reconcile_mouse_buttons(&self, handle: HWND, held: MODIFIERKEYS_FLAGS) {
@@ -1124,13 +1105,14 @@ impl WindowsWindowInner {
         if self.size_move_loop.get() {
             return;
         }
-        if self.state.mouse_press.reconcile(held)
+        let cancelled = self.state.mouse_press.reconcile(held);
+        self.state.callbacks.input.cancel_buttons(cancelled);
+        if cancelled.0 != 0
             && !self.state.mouse_press.any_down()
             && unsafe { GetCapture() } == handle
         {
             unsafe { ReleaseCapture().log_err() };
         }
-        self.dispatch_cancelled_mouse_ups();
     }
 
     fn handle_mouse_down_msg(
