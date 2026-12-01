@@ -3019,9 +3019,36 @@ impl Window {
         }));
         platform_window.on_input({
             let mut cx = cx.to_async();
+            let deferred_releases = Rc::new(Cell::new(Vec::new()));
             Box::new(move |event| {
+                if let PlatformInput::MouseUp(up) = &event
+                    && up.click_count == 0
+                    && cx.app.upgrade().is_some_and(|app| app.is_borrowed())
+                {
+                    // Capture can change synchronously while another window is updating the App.
+                    let mut releases = deferred_releases.take();
+                    let schedule = releases.is_empty();
+                    releases.push(up.clone());
+                    deferred_releases.set(releases);
+                    if schedule {
+                        let pending = deferred_releases.clone();
+                        let mut cx = cx.clone();
+                        cx.foreground_executor()
+                            .clone()
+                            .spawn(async move {
+                                let _ = handle.update(&mut cx, |_, window, cx| {
+                                    window.dispatch_cancelled_releases(&pending, cx);
+                                });
+                            })
+                            .detach();
+                    }
+                    return DispatchEventResult::default();
+                }
                 handle
-                    .update(&mut cx, |_, window, cx| window.dispatch_event(event, cx))
+                    .update(&mut cx, |_, window, cx| {
+                        window.dispatch_cancelled_releases(&deferred_releases, cx);
+                        window.dispatch_event(event, cx)
+                    })
                     .with_context(|| {
                         format!("dispatching input for window {:?}", handle.window_id())
                     })
@@ -9788,7 +9815,13 @@ impl Window {
         result
     }
 
-    /// vue-native fork: the `MouseUp` being dispatched is [`Window::vn_cancel_press`]'s.
+    fn dispatch_cancelled_releases(&mut self, pending: &Cell<Vec<MouseUpEvent>>, cx: &mut App) {
+        for up in pending.take() {
+            self.dispatch_event(PlatformInput::MouseUp(up), cx);
+        }
+    }
+
+    /// The current release cancels the press, including when the platform loses mouse capture.
     pub fn vn_press_cancelled(&self) -> bool {
         self.vn_cancelling_press
     }
@@ -9922,7 +9955,7 @@ impl Window {
         match &mut event {
             PlatformInput::MouseMove(e) => e.position = anchor,
             PlatformInput::MouseDown(e) => e.position = anchor,
-            PlatformInput::MouseUp(e) => e.position = anchor,
+            PlatformInput::MouseUp(e) if e.click_count != 0 => e.position = anchor,
             PlatformInput::Scroll(e) => e.position = anchor,
             PlatformInput::MouseExited(e) => e.position = anchor,
             _ => {}
@@ -10580,7 +10613,11 @@ impl Window {
         };
 
         if let Some(any_mouse_event) = event.mouse_event() {
+            let previous = self.vn_cancelling_press;
+            self.vn_cancelling_press |=
+                matches!(&event, PlatformInput::MouseUp(up) if up.click_count == 0);
             self.dispatch_mouse_event(any_mouse_event, cx);
+            self.vn_cancelling_press = previous;
         } else if let Some(any_key_event) = event.keyboard_event() {
             self.dispatch_key_event(any_key_event, cx);
         } else if let Some(touch_event) = event.touch_event() {
@@ -14483,6 +14520,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn drag_starts_outside_the_platform_threshold(cx: &mut TestAppContext) {
+        cx.set_drag_threshold(size(px(7.), px(3.)));
+        let (_, cx) = cx.add_window_view(|_, _| FileDragView {
+            path: PathBuf::from("file"),
+            observed_drag_moves: Default::default(),
+            observed_drops: Default::default(),
+        });
+        for beyond in [point(px(12.), px(20.)), point(px(20.), px(24.))] {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.simulate_mouse_down(
+                point(px(20.), px(20.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+            cx.simulate_mouse_move(
+                point(px(13.), px(23.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            cx.simulate_mouse_move(beyond, MouseButton::Left, Default::default());
+            assert!(cx.update(|_, cx| cx.has_active_drag()));
+            cx.simulate_mouse_up(beyond, MouseButton::Left, Default::default());
+        }
+    }
+
+    #[gpui::test]
     fn file_drag_is_promoted_once_and_restored_in_source_window(cx: &mut TestAppContext) {
         struct Drag {
             window: AnyWindowHandle,
@@ -15813,6 +15877,50 @@ mod tests {
         // the hover.
         let widen = |root: &mut Root, _: &mut Window, _: &mut Context<Root>| root.width = px(300.);
         assert_eq!(update_and_draw(window, &child, cx, widen).0, 1.);
+    }
+
+    #[gpui::test]
+    fn cancelled_release_disarms_click_and_drag(cx: &mut TestAppContext) {
+        use crate::VisualContext as _;
+
+        struct Target(usize);
+
+        impl Render for Target {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("target")
+                    .size_full()
+                    .on_click(cx.listener(|target, _, _, _| target.0 += 1))
+                    .on_drag((), |_, _, _, cx| cx.new(|_| Empty))
+                    .on_drop(|_: &(), _, _| panic!("cancelled drag was dropped"))
+            }
+        }
+
+        let (target, cx) = cx.add_window_view(|_, _| Target(0));
+        let at = point(px(10.), px(10.));
+        let moved = point(px(40.), px(10.));
+        let cancelled = MouseUpEvent {
+            position: at,
+            click_count: 0,
+            ..Default::default()
+        };
+        cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        let mut platform_window = cx.test_window(cx.window_handle());
+        cx.update(|_, _| {
+            platform_window.simulate_input(PlatformInput::MouseUp(cancelled.clone()));
+        });
+        cx.simulate_mouse_move(moved, None, Default::default());
+        cx.update(|_, cx| {
+            assert!(!cx.has_active_drag());
+            assert_eq!(target.read(cx).0, 0);
+        });
+        cx.simulate_mouse_down(at, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(moved, MouseButton::Left, Default::default());
+        cx.update(|_, cx| assert!(cx.has_active_drag()));
+        cx.simulate_event(cancelled);
+        cx.update(|_, cx| assert!(!cx.has_active_drag()));
+        cx.simulate_click(at, Default::default());
+        cx.update(|_, cx| assert_eq!(target.read(cx).0, 1));
     }
 
     #[gpui::test]

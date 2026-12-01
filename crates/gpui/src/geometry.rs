@@ -309,6 +309,11 @@ impl<T: Clone + Debug + Default + PartialEq> Along for Point<T> {
 }
 
 impl Point<Pixels> {
+    /// Whether this displacement from the press exceeds the platform's drag threshold on either axis.
+    pub fn exceeds_drag_threshold(self, threshold: Size<Pixels>) -> bool {
+        self.x.abs() > threshold.width || self.y.abs() > threshold.height
+    }
+
     /// Scales the point by a given factor, which is typically derived from the resolution
     /// of a target display to ensure proper sizing of UI elements.
     ///

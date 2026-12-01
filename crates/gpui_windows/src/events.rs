@@ -186,13 +186,8 @@ impl WindowsWindowInner {
             crate::frame_pacing::wake_frames();
         }
         let handled = match msg {
-            // `DefWindowProc` answers `MA_NOACTIVATE` for a left click on `HTCAPTION`.
-            // The activation is only triggered when `DefWindowProc` handles the following `WM_NCLBUTTONDOWN`.
-            // The GPUI event is dispatched in between, so a click handler runs while `active_window` is still
-            // whichever window was active before the click. If that handler consumes the
-            // press, `DefWindowProc` never sees it, so the window is never activated at all.
-            // So, let's eagerly activate the window.
-            WM_MOUSEACTIVATE => Some(MA_ACTIVATE as isize),
+            WM_MOUSEACTIVATE => self.handle_mouse_activate(handle, lparam),
+            WM_CAPTURECHANGED => self.handle_capture_changed(lparam),
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
@@ -245,15 +240,19 @@ impl WindowsWindowInner {
             WM_NCMBUTTONUP => {
                 self.handle_nc_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam)
             }
-            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Middle, lparam),
+            WM_LBUTTONDOWN => self.handle_mouse_down_msg(handle, MouseButton::Left, wparam, lparam),
+            WM_RBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Right, wparam, lparam)
+            }
+            WM_MBUTTONDOWN => {
+                self.handle_mouse_down_msg(handle, MouseButton::Middle, wparam, lparam)
+            }
             WM_XBUTTONDOWN => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_down_msg)
             }
-            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, lparam),
-            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, lparam),
-            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, lparam),
+            WM_LBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Left, wparam, lparam),
+            WM_RBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Right, wparam, lparam),
+            WM_MBUTTONUP => self.handle_mouse_up_msg(handle, MouseButton::Middle, wparam, lparam),
             WM_XBUTTONUP => {
                 self.handle_xbutton_msg(handle, wparam, lparam, Self::handle_mouse_up_msg)
             }
@@ -298,6 +297,8 @@ impl WindowsWindowInner {
             | WM_GPUI_INPUT_PANE => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         };
+        // Capture can be lost inside an input callback. Deliver its releases once dispatch unwinds.
+        self.dispatch_cancelled_mouse_ups();
         if let Some(n) = handled {
             LRESULT(n)
         } else {
@@ -487,6 +488,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
+        self.state.mouse_press.clear_activation();
         // A Present that blocks on the compositor inside this modal loop
         // stalls the loop's own message pumping — the window "teleports"
         // after the cursor. Drop frames instead while the loop runs (see
@@ -648,7 +650,9 @@ impl WindowsWindowInner {
     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
         self.start_tracking_mouse(handle, TME_LEAVE);
         let scale_factor = self.state.scale_factor.get();
-        let pressed_button = pressed_button_from_flags(MODIFIERKEYS_FLAGS(wparam.loword() as u32));
+        let held = MODIFIERKEYS_FLAGS(wparam.loword() as u32);
+        self.reconcile_mouse_buttons(handle, held);
+        let pressed_button = crate::mouse::pressed_buttons(held).next();
         if let Some(moved) = self.state.pointer_lock.on_mouse_move(scale_factor) {
             if moved {
                 self.deliver_locked_move(pressed_button);
@@ -660,6 +664,7 @@ impl WindowsWindowInner {
         let x = lparam.signed_loword() as f32;
         let y = lparam.signed_hiword() as f32;
         let new_position = logical_point(x, y, scale_factor);
+        self.state.mouse_press.moved(new_position);
 
         // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
         // repaints under the cursor (e.g. command palette opening). These are not
@@ -1000,29 +1005,104 @@ impl WindowsWindowInner {
         Some(0)
     }
 
+    fn handle_mouse_activate(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
+        let hit = lparam.loword() as u32;
+        let message = lparam.hiword() as u32;
+        if !self.is_popup && hit == HTCLIENT && message == WM_LBUTTONDOWN {
+            // A native child can forward WM_MOUSEACTIVATE while keeping the button messages.
+            let pos = LPARAM(unsafe { GetMessagePos() } as isize);
+            let at = POINT {
+                x: pos.signed_loword().into(),
+                y: pos.signed_hiword().into(),
+            };
+            if unsafe {
+                GetForegroundWindow() == handle || IsChild(handle, WindowFromPoint(at)).as_bool()
+            } {
+                self.state.mouse_press.clear_activation();
+                return Some(MA_ACTIVATE as isize);
+            }
+        }
+        Some(
+            self.state
+                .mouse_press
+                .mouse_activate(self.is_popup, hit, message) as isize,
+        )
+    }
+
+    fn handle_capture_changed(&self, lparam: LPARAM) -> Option<isize> {
+        let new_owner = HWND(lparam.0 as _);
+        if !new_owner.is_invalid() {
+            let owner_thread = unsafe { GetWindowThreadProcessId(new_owner, None) };
+            let this_thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+            if owner_thread != 0 && owner_thread != this_thread {
+                self.state.mouse_press.capture_lost();
+            }
+        }
+        Some(0)
+    }
+
+    fn dispatch_cancelled_mouse_ups(&self) {
+        let cancelled = &self.state.mouse_press.cancelled;
+        if cancelled.get().0 == 0 {
+            return;
+        }
+        if let Some(mut input) = self.state.callbacks.input.take() {
+            for button in crate::mouse::pressed_buttons(cancelled.take()) {
+                input(PlatformInput::MouseUp(MouseUpEvent {
+                    button,
+                    position: point(px(-1_000_000.), px(-1_000_000.)),
+                    modifiers: current_modifiers(),
+                    click_count: 0,
+                }));
+            }
+            self.state.callbacks.input.set(Some(input));
+        }
+    }
+
+    fn reconcile_mouse_buttons(&self, handle: HWND, held: MODIFIERKEYS_FLAGS) {
+        // OLE, menus and the sizing loop can consume the release. Wait for normal
+        // client input before touching the modal owner's gesture.
+        if self.size_move_loop.get() {
+            return;
+        }
+        if self.state.mouse_press.reconcile(held)
+            && !self.state.mouse_press.any_down()
+            && unsafe { GetCapture() } == handle
+        {
+            unsafe { ReleaseCapture().log_err() };
+        }
+        self.dispatch_cancelled_mouse_ups();
+    }
+
     fn handle_mouse_down_msg(
         &self,
         handle: HWND,
         button: MouseButton,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
+        let held_before =
+            MODIFIERKEYS_FLAGS(wparam.loword() as u32) & !crate::mouse::button_flag(button);
+        self.reconcile_mouse_buttons(handle, held_before);
         unsafe { SetCapture(handle) };
 
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
         let x = lparam.signed_loword();
         let y = lparam.signed_hiword();
         let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
         let click_count = self.state.click_state.update(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
+        let position = logical_point(x as f32, y as f32, scale_factor);
+        let first_mouse = self.state.mouse_press.press(button, position);
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return Some(1);
+        };
 
         let input = PlatformInput::MouseDown(MouseDownEvent {
             button,
-            position: logical_point(x as f32, y as f32, scale_factor),
+            position,
             modifiers: current_modifiers(),
             click_count,
-            first_mouse: false,
+            first_mouse,
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
@@ -1032,23 +1112,43 @@ impl WindowsWindowInner {
 
     fn handle_mouse_up_msg(
         &self,
-        _handle: HWND,
+        handle: HWND,
         button: MouseButton,
+        wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        unsafe { ReleaseCapture().log_err() };
-
+        let held_before =
+            MODIFIERKEYS_FLAGS(wparam.loword() as u32) | crate::mouse::button_flag(button);
+        self.reconcile_mouse_buttons(handle, held_before);
+        let x = lparam.signed_loword();
+        let y = lparam.signed_hiword();
+        let position = logical_point(x as f32, y as f32, self.state.scale_factor.get());
+        let activate = self.state.mouse_press.release(button, position);
+        if !self.state.mouse_press.any_down() && unsafe { GetCapture() } == handle {
+            unsafe { ReleaseCapture().log_err() };
+        }
+        if activate {
+            let mut at = POINT {
+                x: x.into(),
+                y: y.into(),
+            };
+            unsafe {
+                if ClientToScreen(handle, &mut at).as_bool()
+                    && GetAncestor(WindowFromPoint(at), GA_ROOT) == handle
+                {
+                    let _ = SetForegroundWindow(handle);
+                    let _ = SetActiveWindow(handle);
+                }
+            }
+        }
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
         };
-        let x = lparam.signed_loword() as f32;
-        let y = lparam.signed_hiword() as f32;
         let click_count = self.state.click_state.current_count.get();
-        let scale_factor = self.state.scale_factor.get();
 
         let input = PlatformInput::MouseUp(MouseUpEvent {
             button,
-            position: logical_point(x, y, scale_factor),
+            position,
             modifiers: current_modifiers(),
             click_count,
         });
@@ -1063,14 +1163,14 @@ impl WindowsWindowInner {
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
-        handler: impl Fn(&Self, HWND, MouseButton, LPARAM) -> Option<isize>,
+        handler: impl Fn(&Self, HWND, MouseButton, WPARAM, LPARAM) -> Option<isize>,
     ) -> Option<isize> {
         let nav_dir = match wparam.hiword() {
             XBUTTON1 => NavigationDirection::Back,
             XBUTTON2 => NavigationDirection::Forward,
             _ => return Some(1),
         };
-        handler(self, handle, MouseButton::Navigate(nav_dir), lparam)
+        handler(self, handle, MouseButton::Navigate(nav_dir), wparam, lparam)
     }
 
     fn handle_mouse_wheel_msg(
@@ -1322,6 +1422,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
+        self.state.mouse_press.clear_activation();
         let activated = wparam.loword() > 0;
 
         let events = self
@@ -2452,21 +2553,6 @@ pub(crate) fn current_modifiers() -> Modifiers {
         shift: is_virtual_key_pressed(VK_SHIFT),
         platform: is_virtual_key_pressed(VK_LWIN) || is_virtual_key_pressed(VK_RWIN),
         function: false,
-    }
-}
-
-fn pressed_button_from_flags(flags: MODIFIERKEYS_FLAGS) -> Option<MouseButton> {
-    match flags {
-        flags if flags.contains(MK_LBUTTON) => Some(MouseButton::Left),
-        flags if flags.contains(MK_RBUTTON) => Some(MouseButton::Right),
-        flags if flags.contains(MK_MBUTTON) => Some(MouseButton::Middle),
-        flags if flags.contains(MK_XBUTTON1) => {
-            Some(MouseButton::Navigate(NavigationDirection::Back))
-        }
-        flags if flags.contains(MK_XBUTTON2) => {
-            Some(MouseButton::Navigate(NavigationDirection::Forward))
-        }
-        _ => None,
     }
 }
 

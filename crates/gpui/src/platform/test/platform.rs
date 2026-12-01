@@ -28,6 +28,7 @@ use std::{
 /// TestPlatform implements the Platform trait for use in tests.
 pub(crate) struct TestPlatform {
     pub(crate) platform_info: Cell<crate::PlatformInfo>,
+    pub(crate) drag_threshold: Cell<crate::Size<crate::Pixels>>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
 
@@ -241,6 +242,7 @@ impl TestPlatform {
                 },
             }),
             background_executor: executor,
+            drag_threshold: Cell::new(crate::DEFAULT_DRAG_THRESHOLD),
             foreground_executor,
             #[cfg(any(test, feature = "test-support"))]
             prompts: Default::default(),
@@ -469,6 +471,10 @@ impl TestPlatform {
 }
 
 impl Platform for TestPlatform {
+    fn drag_threshold(&self) -> crate::Size<crate::Pixels> {
+        self.drag_threshold.get()
+    }
+
     fn platform_info(&self) -> crate::PlatformInfo {
         self.platform_info.get()
     }

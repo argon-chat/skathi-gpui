@@ -137,6 +137,11 @@ impl AppContext for TestAppContext {
 }
 
 impl TestAppContext {
+    /// Sets the per-axis drag threshold in logical pixels for this application.
+    pub fn set_drag_threshold(&mut self, threshold: Size<Pixels>) {
+        self.test_platform.drag_threshold.set(threshold);
+    }
+
     /// Sets the runtime identity used by this test's application.
     pub fn set_platform_info(&mut self, platform_info: crate::PlatformInfo) {
         self.test_platform.platform_info.set(platform_info);

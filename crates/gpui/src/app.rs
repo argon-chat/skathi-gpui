@@ -53,7 +53,7 @@ use crate::{
     Menu, MenuItem, MissingGlyph, OwnedMenu, PathPromptOptions, Pixels, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority, PromptBuilder,
     PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
+    Reservation, ScreenCaptureSource, SharedString, Size, SubscriberSet, Subscription, SvgRenderer,
     SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
     ThermalState, Window, WindowAppearance, WindowBounds, WindowButtonLayout, WindowHandle,
     WindowId, WindowInvalidator, WindowingRequest,
@@ -2181,6 +2181,11 @@ impl App {
     /// Returns the host OS and application target reported by the backend.
     pub fn platform_info(&self) -> crate::PlatformInfo {
         self.platform.platform_info()
+    }
+
+    /// Returns the platform's per-axis drag threshold in logical pixels.
+    pub fn drag_threshold(&self) -> Size<Pixels> {
+        self.platform.drag_threshold()
     }
 
     /// Returns the file URL of the executable with the specified name in the application bundle
