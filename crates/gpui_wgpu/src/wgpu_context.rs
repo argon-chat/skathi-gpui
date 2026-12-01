@@ -457,9 +457,11 @@ impl WgpuContext {
         } else {
             wgpu::Limits::downlevel_defaults()
         };
+        let adapter_limits = adapter.limits();
         let required_limits = base_limits
-            .using_resolution(adapter.limits())
-            .using_alignment(adapter.limits());
+            .using_resolution(adapter_limits.clone())
+            .using_alignment(adapter_limits.clone())
+            .or_worse_values_from(&adapter_limits);
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
