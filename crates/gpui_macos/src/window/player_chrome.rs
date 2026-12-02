@@ -17,6 +17,7 @@ pub(super) struct PlayerChrome {
     pub(super) child_level_floor: Option<NSInteger>,
     switching_panel: bool,
     swap_on_show: bool,
+    shown_with_owner: Vec<objc2::rc::Weak<NSWindow>>,
     hidden_children: Vec<objc2::rc::Weak<NSWindow>>,
     window_update: Option<WindowUpdate>,
     pub(super) windowed_behavior: Option<NSWindowCollectionBehavior>,
@@ -306,8 +307,38 @@ fn copy_window_settings(source: &NSWindow, target: &NSWindow, is_panel: bool, le
     target.setFrame_display(source.frame(), false);
 }
 
+/// AppKit may not have restored every attached child's visibility yet when the owner is shown.
+/// Remember which children went away with it. An explicit orderOut detaches a child, so it
+/// will no longer be in the owner's childWindows when a subsequent swap transfers them.
+pub(super) fn will_hide(state: &Rc<Mutex<MacWindowState>>) {
+    let mut s = state.lock();
+    let window = s.native_window();
+    if s.player_chrome.windowed_level.is_some() && window.isVisible() && !window.isMiniaturized() {
+        s.player_chrome.shown_with_owner = window
+            .childWindows()
+            .iter()
+            .flat_map(|list| list.iter())
+            .filter(|child| child.isVisible() && !child.isMiniaturized())
+            .map(|child| objc2::rc::Weak::from_retained(&child))
+            .collect();
+    }
+}
+
+/// A GPUI task can reveal the window between AppKit events. Finish the deferred swap before
+/// reporting a successful show, even when no further NSApplicationDidUpdate notification arrives.
+pub(super) fn did_show(state: &Rc<Mutex<MacWindowState>>) {
+    let pending = state.lock().player_chrome.swap_on_show;
+    if pending {
+        sync_panel(state);
+    }
+    let mut s = state.lock();
+    if !s.player_chrome.swap_on_show {
+        s.player_chrome.shown_with_owner.clear();
+    }
+}
+
 pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
-    let (source_ptr, enter, level, other) = {
+    let (source_ptr, enter, level, other, shown_with_owner) = {
         let mut s = state.lock();
         let Some(level) = s.player_chrome.windowed_level else {
             return;
@@ -340,7 +371,13 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
         }
         s.player_chrome.swap_on_show = false;
         s.player_chrome.switching_panel = true;
-        (s.native_window, enter, level, s.player_chrome.parked.take())
+        (
+            s.native_window,
+            enter,
+            level,
+            s.player_chrome.parked.take(),
+            mem::take(&mut s.player_chrome.shown_with_owner),
+        )
     };
 
     // SAFETY: MacWindow owns one +1 reference to its active window. Move that reference to
@@ -389,7 +426,7 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
     }
     // Ordering out the old parent also hides its children. Transfer them while their
     // visibility, screen position and key status still describe the live window.
-    let hidden = transfer_children(&source, &target, children);
+    let hidden = transfer_children(&source, &target, children, &shown_with_owner);
     source.orderOut(None);
     if let Some(child) = key_child {
         child.makeKeyWindow();
@@ -410,6 +447,7 @@ fn transfer_children(
     source: &NSWindow,
     target: &NSWindow,
     mut children: Vec<Retained<NSWindow>>,
+    shown_with_owner: &[objc2::rc::Weak<NSWindow>],
 ) -> Vec<objc2::rc::Weak<NSWindow>> {
     let mut hidden = Vec::new();
     if children.is_empty() {
@@ -437,7 +475,10 @@ fn transfer_children(
         } else {
             NSWindowOrderingMode::Above
         };
-        if !child.isVisible() {
+        let comes_back_with_owner = shown_with_owner
+            .iter()
+            .any(|known| known.load().is_some_and(|known| ptr::eq(&*known, &*child)));
+        if !child.isVisible() && !comes_back_with_owner {
             // addChildWindow orders its argument. Preserve a separately hidden child's intent
             // through both swaps, and attach it to the then-active window when it is shown.
             source.removeChildWindow(&child);
