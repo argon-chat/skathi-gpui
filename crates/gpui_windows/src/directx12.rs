@@ -71,10 +71,14 @@ pub(crate) fn retire_current() {
 pub(crate) struct DirectXDevices {
     pub(super) gpu: Arc<device::Device>,
     pub(crate) device: ID3D12Device,
+    pipelines: Arc<parking_lot::Mutex<pipelines::Pipelines>>,
 }
 impl DirectXDevices {
     pub(crate) fn new() -> Result<Self> {
         let gpu = device::Device::new()?;
+        let pipelines = Arc::new(parking_lot::Mutex::new(pipelines::Pipelines::new(
+            &gpu.device,
+        )?));
         let mut current = CURRENT.lock().unwrap_or_else(|error| error.into_inner());
         current.generation += 1;
         current.device = Arc::downgrade(&gpu);
@@ -85,6 +89,7 @@ impl DirectXDevices {
         }
         Ok(Self {
             device: gpu.device.clone(),
+            pipelines,
             gpu,
         })
     }
