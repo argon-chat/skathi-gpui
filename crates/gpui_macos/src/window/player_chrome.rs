@@ -12,9 +12,101 @@ pub(super) struct PlayerChrome {
     pub(super) fullscreen: bool,
     /// The requested windowed level. Sheets and popups keep their own native roles.
     pub(super) windowed_level: Option<NSInteger>,
+    /// An attached window with an explicit level stays at least as high as its parent.
+    /// Without a request, AppKit popups and foreign windows keep their native level.
+    pub(super) child_level_floor: Option<NSInteger>,
     switching_panel: bool,
+    swap_on_show: bool,
+    hidden_children: Vec<objc2::rc::Weak<NSWindow>>,
+    window_update: Option<WindowUpdate>,
     pub(super) windowed_behavior: Option<NSWindowCollectionBehavior>,
     pub(super) cover: Option<Retained<NSView>>,
+}
+
+struct WindowUpdate(Retained<AnyObject>);
+
+impl Drop for WindowUpdate {
+    fn drop(&mut self) {
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let _: () = msg_send![center, removeObserver: &*self.0];
+        }
+    }
+}
+
+impl PlayerChrome {
+    pub(super) fn stop_observing(&mut self) {
+        self.window_update.take();
+    }
+
+    fn watch_visibility(&mut self, state: &Rc<Mutex<MacWindowState>>) {
+        if self.window_update.is_some() {
+            return;
+        }
+        let weak = Rc::downgrade(state);
+        let block = RcBlock::new(move |_: NonNull<AnyObject>| {
+            let Some(state) = weak.upgrade() else { return };
+            let Some(mut s) = state.try_lock() else {
+                return;
+            };
+            if s.player_chrome.switching_panel || s.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let window = s.native_window();
+            let ready = window.isVisible() && !window.isMiniaturized();
+            let retry = s.player_chrome.swap_on_show && ready;
+            let mut shown = Vec::new();
+            s.player_chrome.hidden_children.retain(|weak| {
+                let Some(child) = weak.load() else {
+                    return false;
+                };
+                if child.parentWindow().is_some() {
+                    return false;
+                }
+                if ready && child.isVisible() {
+                    shown.push(child);
+                    return false;
+                }
+                true
+            });
+            if retry {
+                s.player_chrome.swap_on_show = false;
+            }
+            if !s.player_chrome.swap_on_show && s.player_chrome.hidden_children.is_empty() {
+                s.player_chrome.stop_observing();
+            }
+            drop(s);
+            if retry {
+                sync_panel(&state);
+            }
+            if !shown.is_empty() {
+                let owner = state.lock().native_window().retain();
+                for child in shown {
+                    // A client may have reparented this child while the owner was switching.
+                    if child.parentWindow().is_none() {
+                        let frame = child.frame();
+                        let level = attached_level(&child, owner.level());
+                        unsafe {
+                            owner.addChildWindow_ordered(&child, NSWindowOrderingMode::Above)
+                        };
+                        set_level(&child, level);
+                        child.setFrameOrigin(frame.origin);
+                    }
+                }
+            }
+        });
+        // AppKit posts this after processing window updates, even if a window was shown
+        // behind another and its occlusion state did not change.
+        unsafe {
+            let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+            let token: *mut AnyObject = msg_send![center,
+                addObserverForName: ns_string("NSApplicationDidUpdateNotification"),
+                object: ptr::null_mut::<AnyObject>(), queue: ptr::null_mut::<AnyObject>(),
+                usingBlock: &*block
+            ];
+            self.window_update = Retained::retain(token).map(WindowUpdate);
+        }
+    }
 }
 
 pub(super) extern "C" fn cannot_become_main(_: &AnyObject, _: Sel) -> Bool {
@@ -34,6 +126,7 @@ pub(super) fn for_kind(kind: &WindowKind) -> PlayerChrome {
     };
     PlayerChrome {
         windowed_level,
+        child_level_floor: windowed_level,
         ..PlayerChrome::default()
     }
 }
@@ -227,10 +320,25 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
             || s.player_chrome.switching_panel
             || !s.owns_host()
             || w.attachedSheet().is_some()
-            || is_workspace_panel(unsafe { &*s.native_window }) == enter
         {
             return;
         }
+        if is_workspace_panel(unsafe { &*s.native_window }) == enter {
+            s.player_chrome.swap_on_show = false;
+            if s.player_chrome.hidden_children.is_empty() {
+                s.player_chrome.stop_observing();
+            }
+            return;
+        }
+        // AppKit restores an ordered-out parent's attached children together with it. Swapping
+        // the hidden group would lose which children are meant to be shown with their parent.
+        if (!w.isVisible() || w.isMiniaturized()) && w.childWindows().is_some_and(|c| !c.is_empty())
+        {
+            s.player_chrome.swap_on_show = true;
+            s.player_chrome.watch_visibility(state);
+            return;
+        }
+        s.player_chrome.swap_on_show = false;
         s.player_chrome.switching_panel = true;
         (s.native_window, enter, level, s.player_chrome.parked.take())
     };
@@ -281,7 +389,7 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
     }
     // Ordering out the old parent also hides its children. Transfer them while their
     // visibility, screen position and key status still describe the live window.
-    transfer_children(&source, &target, children);
+    let hidden = transfer_children(&source, &target, children);
     source.orderOut(None);
     if let Some(child) = key_child {
         child.makeKeyWindow();
@@ -290,13 +398,22 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
     let mut s = state.lock();
     s.player_chrome.parked = Some(source);
     s.player_chrome.switching_panel = false;
+    if !hidden.is_empty() {
+        s.player_chrome.hidden_children.extend(hidden);
+        s.player_chrome.watch_visibility(state);
+    }
     drop(s);
     settle_traffic_lights(state);
 }
 
-fn transfer_children(source: &NSWindow, target: &NSWindow, mut children: Vec<Retained<NSWindow>>) {
+fn transfer_children(
+    source: &NSWindow,
+    target: &NSWindow,
+    mut children: Vec<Retained<NSWindow>>,
+) -> Vec<objc2::rc::Weak<NSWindow>> {
+    let mut hidden = Vec::new();
     if children.is_empty() {
-        return;
+        return hidden;
     }
     let numbers = NSWindow::windowNumbersWithOptions(
         objc2_app_kit::NSWindowNumberListOptions::empty(),
@@ -320,30 +437,61 @@ fn transfer_children(source: &NSWindow, target: &NSWindow, mut children: Vec<Ret
         } else {
             NSWindowOrderingMode::Above
         };
+        if !child.isVisible() {
+            // addChildWindow orders its argument. Preserve a separately hidden child's intent
+            // through both swaps, and attach it to the then-active window when it is shown.
+            source.removeChildWindow(&child);
+            hidden.push(objc2::rc::Weak::from_retained(&child));
+            continue;
+        }
         let frame = child.frame();
-        let shown = child.isVisible();
+        let level = attached_level(&child, target.level());
         source.removeChildWindow(&child);
-        let raw = Retained::as_ptr(&child).cast_mut().cast::<AnyObject>();
-        // GPUI windows remember their own requested level while their owner is floating.
-        // Foreign children retain their native level.
+        // SAFETY: this live child has just been detached from its old parent.
         unsafe {
-            if is_gpui_window(raw)
-                && let Some(state) = window_state_if_set(&*raw)
-            {
-                let requested = state.lock().player_chrome.windowed_level;
-                child.setLevel(requested.unwrap_or(target.level()).max(target.level()));
-            }
             target.addChildWindow_ordered(&child, order);
         }
+        set_level(&child, level);
         child.setFrameOrigin(frame.origin);
-        if shown {
-            child.orderWindow_relativeTo(order, if below { target.windowNumber() } else { above });
-            if !below {
-                above = child.windowNumber();
-            }
-        } else {
-            child.orderOut(None);
+        child.orderWindow_relativeTo(order, if below { target.windowNumber() } else { above });
+        if !below {
+            above = child.windowNumber();
         }
+    }
+    hidden
+}
+
+fn attached_level(child: &NSWindow, parent_level: NSInteger) -> NSInteger {
+    let raw = ptr::from_ref(child).cast_mut().cast::<AnyObject>();
+    // SAFETY: only our native window classes carry the GPUI state ivar.
+    unsafe {
+        if is_gpui_window(raw)
+            && let Some(state) = window_state_if_set(&*raw)
+            && let Some(floor) = state.lock().player_chrome.child_level_floor
+        {
+            return floor.max(parent_level);
+        }
+    }
+    child.level()
+}
+
+pub(super) fn set_level(window: &NSWindow, level: NSInteger) {
+    if window.level() == level {
+        return;
+    }
+    // Capture independent native levels before changing the parent's AppKit ordering.
+    let children: Vec<_> = window
+        .childWindows()
+        .iter()
+        .flat_map(|list| list.iter())
+        .map(|child| {
+            let next = attached_level(&child, level);
+            (child, next)
+        })
+        .collect();
+    window.setLevel(level);
+    for (child, next) in children {
+        set_level(&child, next);
     }
 }
 
@@ -452,7 +600,7 @@ pub(super) fn finish_fullscreen(state: &Rc<Mutex<MacWindowState>>, fullscreen: b
                 window.setCollectionBehavior(behavior);
             }
             if let Some(level) = level {
-                window.setLevel(level);
+                set_level(window, level);
             }
             sync_panel(&state);
         })

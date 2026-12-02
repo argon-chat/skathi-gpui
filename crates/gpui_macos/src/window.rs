@@ -1748,6 +1748,7 @@ impl Drop for MacWindow {
         let kept_view = this.kept_view.take();
         let sheet_parent = this.sheet_parent.take();
         let parked = this.player_chrome.parked.take();
+        this.player_chrome.stop_observing();
         match &mut this.frame_source {
             FrameSource::Metal(metal_frames) => metal_frames.replace(None),
             FrameSource::DisplayLink(frame_source) => drop(frame_source.take()),
@@ -2730,6 +2731,7 @@ impl PlatformWindow for MacWindow {
         };
         let window = {
             let mut state = self.0.lock();
+            state.player_chrome.child_level_floor = Some(level);
             if state.player_chrome.windowed_level.is_some() {
                 state.player_chrome.windowed_level = Some(level);
                 if state.player_chrome.fullscreen {
@@ -2738,9 +2740,11 @@ impl PlatformWindow for MacWindow {
             }
             state.native_window
         };
-        unsafe {
-            let _: () = msg_send![window, setLevel: level];
-        }
+        let window = unsafe { &*window.cast::<NSWindow>() };
+        let level = window
+            .parentWindow()
+            .map_or(level, |parent| level.max(parent.level()));
+        player_chrome::set_level(window, level);
         player_chrome::sync_panel(&self.0);
         true
     }
