@@ -243,6 +243,11 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
     let responder = source.firstResponder();
     let key = source.isKeyWindow();
     let visible = source.isVisible();
+    let children = source
+        .childWindows()
+        .map(|list| list.to_vec())
+        .unwrap_or_default();
+    let key_child = children.iter().find(|child| child.isKeyWindow()).cloned();
     let target_ptr = Retained::as_ptr(&target).cast_mut().cast::<AnyObject>();
     source.setDelegate(None);
     copy_window_settings(&source, &target, enter, level);
@@ -274,13 +279,72 @@ pub(super) fn sync_panel(state: &Rc<Mutex<MacWindowState>>) {
             target.makeKeyWindow();
         }
     }
+    // Ordering out the old parent also hides its children. Transfer them while their
+    // visibility, screen position and key status still describe the live window.
+    transfer_children(&source, &target, children);
     source.orderOut(None);
+    if let Some(child) = key_child {
+        child.makeKeyWindow();
+    }
     let _owned_by_mac_window = Retained::into_raw(target);
     let mut s = state.lock();
     s.player_chrome.parked = Some(source);
     s.player_chrome.switching_panel = false;
     drop(s);
     settle_traffic_lights(state);
+}
+
+fn transfer_children(source: &NSWindow, target: &NSWindow, mut children: Vec<Retained<NSWindow>>) {
+    if children.is_empty() {
+        return;
+    }
+    let numbers = NSWindow::windowNumbersWithOptions(
+        objc2_app_kit::NSWindowNumberListOptions::empty(),
+        MainThreadMarker::new().unwrap(),
+    );
+    let rank = |w: &NSWindow| {
+        numbers.as_ref().and_then(|list| {
+            list.iter()
+                .position(|n| n.integerValue() == w.windowNumber())
+        })
+    };
+    let parent_rank = rank(source);
+    children.sort_by_cached_key(|child| std::cmp::Reverse(rank(child)));
+    let mut above = target.windowNumber();
+    for child in children {
+        let below = rank(&child)
+            .zip(parent_rank)
+            .is_some_and(|(child, parent)| child > parent);
+        let order = if below {
+            NSWindowOrderingMode::Below
+        } else {
+            NSWindowOrderingMode::Above
+        };
+        let frame = child.frame();
+        let shown = child.isVisible();
+        source.removeChildWindow(&child);
+        let raw = Retained::as_ptr(&child).cast_mut().cast::<AnyObject>();
+        // GPUI windows remember their own requested level while their owner is floating.
+        // Foreign children retain their native level.
+        unsafe {
+            if is_gpui_window(raw)
+                && let Some(state) = window_state_if_set(&*raw)
+            {
+                let requested = state.lock().player_chrome.windowed_level;
+                child.setLevel(requested.unwrap_or(target.level()).max(target.level()));
+            }
+            target.addChildWindow_ordered(&child, order);
+        }
+        child.setFrameOrigin(frame.origin);
+        if shown {
+            child.orderWindow_relativeTo(order, if below { target.windowNumber() } else { above });
+            if !below {
+                above = child.windowNumber();
+            }
+        } else {
+            child.orderOut(None);
+        }
+    }
 }
 
 pub(super) fn toggle_fullscreen(state: &Rc<Mutex<MacWindowState>>, fade: bool) {
