@@ -562,7 +562,7 @@ struct Renderer {
     hwnd: HWND,
     gpu: Arc<Device>,
     atlas: Arc<Atlas>,
-    pipelines: Pipelines,
+    pipelines: Arc<parking_lot::Mutex<Pipelines>>,
     swap_chain: Option<IDXGISwapChain3>,
     latency: Option<FrameLatency>,
     /// A latency wait succeeded and no present has consumed it yet.
@@ -719,8 +719,8 @@ impl Renderer {
         } else {
             Some(Composition::new(hwnd, &swap_chain)?)
         };
-        let mut pipelines = Pipelines::new(&gpu.device)?;
-        pipelines.prewarm(FORMAT);
+        let pipelines = devices.pipelines.clone();
+        pipelines.lock().prewarm(FORMAT);
         let atlas = Arc::new(Atlas::new(gpu.clone()));
         let back_buffers = Self::buffers(&gpu, &swap_chain, 1, 1, FORMAT)?;
         Ok(Self {
@@ -840,7 +840,7 @@ impl Renderer {
         self.vn_snapshots.clear();
         self.hdr_scene = None;
         if output.is_some() {
-            self.pipelines.prewarm(HDR_FORMAT);
+            self.pipelines.lock().prewarm(HDR_FORMAT);
         }
         Ok(())
     }
@@ -1078,7 +1078,9 @@ impl Renderer {
         present: bool,
         uploads: &mut UploadPool,
     ) -> Result<u64> {
-        self.pipelines.warm_app_effects();
+        let shared = self.pipelines.clone();
+        let mut pipelines = shared.lock();
+        pipelines.warm_app_effects();
         let profile_target = self.hwnd.0 as usize;
         let prepare_profile =
             crate::profiling::span(profile_target, "native", "D3D12 prepare pipelines");
@@ -1093,12 +1095,12 @@ impl Renderer {
         }
         trim_scratch(&mut self.layers, depth, &mut self.idle_frames.layers);
         self.vn_age_snapshots(scene);
-        let needs_backdrop = self.prepare_pipelines(scene)?;
+        let needs_backdrop = Self::prepare_pipelines(scene, self.format, &mut pipelines)?;
         // An HDR window draws its scene into a half-float target of its own and
         // linearises that into the swap chain (`HDR_OUTPUT_HLSL`).
         let output = match self.hdr {
             Some(hdr) if present && target.format == HDR_FORMAT => {
-                let pipeline = self.pipelines.hdr_output(HDR_FORMAT)?;
+                let pipeline = pipelines.hdr_output(HDR_FORMAT)?;
                 let fits = self
                     .hdr_scene
                     .as_ref()
@@ -1138,7 +1140,7 @@ impl Renderer {
         } else {
             0
         };
-        let effects = self.prepare_vn_effects(scene)?;
+        let effects = self.prepare_vn_effects(scene, &mut pipelines)?;
         // The snapshot counts as one more level below the pyramid.
         let mut held = usize::from(self.snapshot.is_some()) + self.blur.len();
         let needed = if needs_backdrop {
@@ -1282,7 +1284,7 @@ impl Renderer {
             let mut encoding = Encoding {
                 gpu: &gpu,
                 list,
-                pipelines: &mut self.pipelines,
+                pipelines: &mut pipelines,
                 textures: &textures,
                 effect_textures: &effect_textures,
                 changes: &mut changes,
@@ -1354,7 +1356,11 @@ impl Renderer {
         }
         result
     }
-    fn prepare_pipelines(&mut self, scene: &Scene) -> Result<bool> {
+    fn prepare_pipelines(
+        scene: &Scene,
+        format: DXGI_FORMAT,
+        pipelines: &mut Pipelines,
+    ) -> Result<bool> {
         ensure!(
             scene.surfaces.is_empty(),
             "Native PaintSurface carries no Windows pixel source; use atlas GPU images"
@@ -1390,7 +1396,7 @@ impl Renderer {
             ),
         ] {
             if needed {
-                self.pipelines.pipeline(module, self.format, samples)?;
+                pipelines.pipeline(module, format, samples)?;
             }
         }
         if scene
@@ -1398,27 +1404,24 @@ impl Renderer {
             .iter()
             .any(|layer| layer.flags & vn_layer_flags::PLUS_LIGHTER != 0)
         {
-            self.pipelines.vn_plus_lighter(self.format)?;
+            pipelines.vn_plus_lighter(format)?;
         }
         let mut needs_backdrop = !scene.backdrop_blur_rects.is_empty();
         let mut effects = HashSet::new();
         let layer_quads = scene.vn_effect_draws.iter().map(|draw| &draw.quad);
         for effect in scene.effect_quads.iter().chain(layer_quads) {
             if effects.insert(effect.effect_id)
-                && let Some((_, backdrop)) =
-                    self.pipelines.effect(effect.effect_id, self.format, 1)?
+                && let Some((_, backdrop)) = pipelines.effect(effect.effect_id, format, 1)?
             {
                 needs_backdrop |= backdrop;
             }
         }
         if !scene.vn_effect_draws.is_empty() {
-            self.pipelines.effect(effect_id::CONTENT, self.format, 1)?;
+            pipelines.effect(effect_id::CONTENT, format, 1)?;
         }
         if needs_backdrop {
-            self.pipelines
-                .pipeline(ShaderModule::BlurDownsample, self.format, 1)?;
-            self.pipelines
-                .pipeline(ShaderModule::BlurUpsample, self.format, 1)?;
+            pipelines.pipeline(ShaderModule::BlurDownsample, format, 1)?;
+            pipelines.pipeline(ShaderModule::BlurUpsample, format, 1)?;
             let layer_quads = scene.vn_effect_draws.iter().map(|draw| &draw.quad);
             if scene
                 .effect_quads
@@ -1431,7 +1434,7 @@ impl Renderer {
                     ShaderModule::BlurDownsample,
                     ShaderModule::BlurUpsample,
                 ] {
-                    self.pipelines.pipeline(module, HDR_FORMAT, 1)?;
+                    pipelines.pipeline(module, HDR_FORMAT, 1)?;
                 }
             }
         }
@@ -1439,7 +1442,11 @@ impl Renderer {
     }
     /// The frame's effect layer quads and history steps ([`VnEffectFrame`]),
     /// after [`Self::prepare_pipelines`].
-    fn prepare_vn_effects(&mut self, scene: &Scene) -> Result<VnEffectFrame> {
+    fn prepare_vn_effects(
+        &mut self,
+        scene: &Scene,
+        pipelines: &mut Pipelines,
+    ) -> Result<VnEffectFrame> {
         let mut frame = VnEffectFrame::default();
         if scene.vn_effect_draws.is_empty() {
             return Ok(frame);
@@ -1450,8 +1457,7 @@ impl Renderer {
         let mut steps = Vec::new();
         for draw in &scene.vn_effect_draws {
             let mut quad = draw.quad;
-            let history = if quad.has_history() && self.pipelines.history(quad.effect_id)?.is_some()
-            {
+            let history = if quad.has_history() && pipelines.history(quad.effect_id)?.is_some() {
                 let gpu = &self.gpu;
                 self.histories.prepare(
                     draw.history,
@@ -3227,6 +3233,57 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
+    #[ignore = "requires a Windows compositor and D3D12; run explicitly"]
+    fn popup_renderers_share_pipelines_and_release_their_atlases() -> Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let devices = DirectXDevices::new()?;
+        let mut first_pipeline = None;
+        for _ in 0..4 {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    240,
+                    160,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            let renderer = Renderer::new(hwnd, &devices, false);
+            let result = renderer.and_then(|renderer| {
+                let atlas = Arc::downgrade(&renderer.atlas);
+                let state = renderer
+                    .pipelines
+                    .lock()
+                    .pipeline(ShaderModule::Quad, FORMAT, 1)?;
+                if let Some(first) = &first_pipeline {
+                    assert_eq!(&state, first);
+                } else {
+                    first_pipeline = Some(state);
+                }
+                drop(renderer);
+                assert!(atlas.upgrade().is_none());
+                Ok(())
+            });
+            unsafe {
+                DestroyWindow(hwnd)?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    #[::core::prelude::v1::test]
     #[ignore = "requires a native D3D12 hardware adapter; run explicitly on Windows"]
     fn native_descriptor_pages_reuse_after_the_frame_slot_fence() -> Result<()> {
         struct ReleaseGate(ID3D12Fence);
@@ -3332,7 +3389,7 @@ mod tests {
         Ok(Renderer {
             hwnd: HWND(ptr::null_mut()),
             atlas: Arc::new(Atlas::new(gpu.clone())),
-            pipelines: Pipelines::new(&gpu.device)?,
+            pipelines: Arc::new(parking_lot::Mutex::new(Pipelines::new(&gpu.device)?)),
             gpu,
             swap_chain: None,
             latency: None,

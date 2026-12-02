@@ -290,11 +290,13 @@ impl Pipelines {
         let fragments = {
             let mut warm = self.app_warm.lock();
             if warm.formats.contains(&format) {
-                Vec::new()
-            } else {
-                warm.formats.push(format);
-                warm.fragments.iter().filter_map(Weak::upgrade).collect()
+                return;
             }
+            warm.formats.push(format);
+            warm.fragments
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect::<Vec<_>>()
         };
         let device = self.device.clone();
         let root = self.root_signature.clone();
@@ -303,7 +305,7 @@ impl Pipelines {
             .name("dx12-pso-warmup".into())
             .spawn(move || {
                 for (module, samples) in WARM_MODULES {
-                    // The renderer is gone (closed window, lost device).
+                    // Stop once this device generation is gone.
                     let Some(warmed) = warmed.upgrade() else {
                         return;
                     };
