@@ -2154,20 +2154,23 @@ impl PlatformWindow for MacWindow {
     fn activate(&self) {
         let state = self.0.clone();
         let lock = self.0.lock();
-        let window = lock.native_window;
-        let view = lock.native_view.as_ptr();
         let closed = lock.closed.clone();
         let executor = lock.foreground_executor.clone();
         executor
             .spawn(async move {
                 if !closed.load(Ordering::Acquire) {
-                    let window = unsafe { &*window.cast::<NSWindow>() };
+                    // A previous show or options update may already have exchanged the two hosts.
+                    let (window, view) = {
+                        let s = state.lock();
+                        (s.native_window().retain(), s.native_view.as_ptr())
+                    };
                     let reveal = !window.isVisible();
                     if reveal {
                         let view = unsafe { &*view.cast::<NSView>() };
                         view.setNeedsDisplay(true);
                     }
                     window.makeKeyAndOrderFront(None);
+                    player_chrome::did_show(&state);
                     if reveal {
                         player_chrome::settle_traffic_lights(&state);
                     }
@@ -2350,6 +2353,7 @@ impl PlatformWindow for MacWindow {
     }
 
     fn minimize(&self) {
+        player_chrome::will_hide(&self.0);
         let window = self.0.lock().native_window;
         unsafe {
             let _: () = msg_send![window, miniaturize: ptr::null_mut::<AnyObject>()];
@@ -2426,21 +2430,19 @@ impl PlatformWindow for MacWindow {
         let closed = this.closed.clone();
         this.foreground_executor
             .spawn(async move {
-                let window = state.lock().native_window;
                 if closed.load(Ordering::Acquire) || !should_show() {
                     completed(false);
                     return;
                 }
-                unsafe {
-                    let view = &*view.cast::<NSView>();
-                    view.setNeedsDisplay(true);
-                    if activate {
-                        let _: () =
-                            msg_send![window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
-                    } else {
-                        let _: () = msg_send![window, orderFront: ptr::null_mut::<AnyObject>()];
-                    }
+                let window = state.lock().native_window().retain();
+                let view = unsafe { &*view.cast::<NSView>() };
+                view.setNeedsDisplay(true);
+                if activate {
+                    window.makeKeyAndOrderFront(None);
+                } else {
+                    window.orderFront(None);
                 }
+                player_chrome::did_show(&state);
                 refresh_covered_window(&state);
                 player_chrome::settle_traffic_lights(&state);
                 completed(true);
@@ -2488,12 +2490,14 @@ impl PlatformWindow for MacWindow {
                 let window = state.lock().native_window;
                 if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, deminiaturize: ptr::null_mut::<AnyObject>()];
+                    player_chrome::did_show(&state);
                 })
             })
             .detach();
     }
 
     fn vn_hide(&self) -> bool {
+        player_chrome::will_hide(&self.0);
         let window = self.0.lock().native_window;
         unsafe {
             let _: () = msg_send![window, orderOut: ptr::null_mut::<AnyObject>()];
