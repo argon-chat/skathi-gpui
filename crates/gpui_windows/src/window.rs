@@ -1620,6 +1620,9 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+        if !ui_automation_available() {
+            return;
+        }
         let action_handler = A11yActionHandler(callbacks.action);
         let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
 
@@ -1658,6 +1661,30 @@ impl PlatformWindow for WindowsWindow {
     fn a11y_update_window_bounds(&self) {
         // Windows UIA handles window bounds tracking automatically.
     }
+}
+
+/// vue-native fork: whether `uiautomationcore.dll` loads. Some stripped-down installs lack it, and
+/// when it is delay-loaded the adapter's first call would end the process. Without it the window
+/// gets no adapter, and every other accessibility path does nothing.
+fn ui_automation_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        // SAFETY: a system DLL by name, from System32 only. The module is never freed, so a load
+        // of that name after this one (a delay-load) gets the System32 copy.
+        match unsafe {
+            LoadLibraryExW(
+                w!("uiautomationcore.dll"),
+                None,
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        } {
+            Ok(_) => true,
+            Err(error) => {
+                log::warn!("UI Automation is unavailable, accessibility is off: {error}");
+                false
+            }
+        }
+    })
 }
 
 pub(crate) struct A11yState {
