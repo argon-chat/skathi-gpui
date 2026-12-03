@@ -1710,8 +1710,10 @@ impl accesskit::ActionHandler for A11yActionHandler {
     }
 }
 
+/// vue-native fork: the second field holds the paths `DragEnter` gave the app, which `Drop`
+/// compares with the ones the source hands out on drop.
 #[implement(IDropTarget)]
-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
+struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>, RefCell<SmallVec<[PathBuf; 2]>>);
 
 impl WindowsDragDropHandler {
     fn dispatch(&self, event: FileDropEvent, offer: DragOffer) -> DropOperation {
@@ -1767,6 +1769,33 @@ fn drop_data<R>(object: &IDataObject, format: u16, read: impl FnOnce(HGLOBAL) ->
         ReleaseStgMedium(&mut medium);
         result
     }
+}
+
+/// The `CF_HDROP` file list of `object`, or `None` when it has none.
+fn drop_paths(object: &IDataObject) -> Option<SmallVec<[PathBuf; 2]>> {
+    drop_data(object, CF_HDROP.0, |global| {
+        let mut paths = SmallVec::new();
+        with_file_names(HDROP(global.0), |name| paths.push(PathBuf::from(name)));
+        paths
+    })
+}
+
+/// The plain text, URL and MIME-typed strings of `object`, added to `offer`.
+fn drop_strings(object: &IDataObject, offer: &mut DragOffer) {
+    let url_format = unsafe {
+        windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!(
+            "UniformResourceLocatorW"
+        ))
+    } as u16;
+    for (format, mime) in [
+        (CF_UNICODETEXT.0, "text/plain"),
+        (url_format, "text/uri-list"),
+    ] {
+        if let Some(text) = drop_data(object, format, drag_wide_string).flatten() {
+            offer.strings.push((mime.into(), text));
+        }
+    }
+    drag_mime_strings(object, offer);
 }
 
 fn drag_wide_string(global: HGLOBAL) -> Option<String> {
@@ -1862,24 +1891,9 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
         let position = self.point(screen);
         unsafe {
             let mut offer = drop_offer(keys, *effect);
-            let paths = drop_data(object, CF_HDROP.0, |global| {
-                let mut paths = SmallVec::new();
-                with_file_names(HDROP(global.0), |name| paths.push(PathBuf::from(name)));
-                paths
-            })
-            .unwrap_or_default();
-            let url_format = windows::Win32::System::DataExchange::RegisterClipboardFormatW(
-                windows::core::w!("UniformResourceLocatorW"),
-            ) as u16;
-            for (format, mime) in [
-                (CF_UNICODETEXT.0, "text/plain"),
-                (url_format, "text/uri-list"),
-            ] {
-                if let Some(text) = drop_data(object, format, drag_wide_string).flatten() {
-                    offer.strings.push((mime.into(), text));
-                }
-            }
-            drag_mime_strings(object, &mut offer);
+            let paths = drop_paths(object).unwrap_or_default();
+            drop_strings(object, &mut offer);
+            *self.1.borrow_mut() = paths.clone();
             let op = if paths.is_empty() && offer.strings.is_empty() {
                 DropOperation::None
             } else {
@@ -1924,6 +1938,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        self.1.take();
         unsafe {
             self.0.drop_target_helper.DragLeave().log_err();
         }
@@ -1940,11 +1955,28 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
     ) -> windows::core::Result<()> {
         let object = data.ok()?;
         let screen = POINT { x: pt.x, y: pt.y };
+        let position = self.point(screen);
+        let entered = self.1.take();
         unsafe {
+            // vue-native fork: archivers (7-Zip, NanaZip) list placeholder paths while the drag
+            // runs, extract only when the data is asked for after release, and delete the files
+            // once this returns. The app takes the real paths here, synchronously.
+            if let Some(paths) = drop_paths(object)
+                && !paths.is_empty()
+                && paths != entered
+            {
+                let mut offer = drop_offer(keys, *effect);
+                drop_strings(object, &mut offer);
+                self.dispatch(
+                    FileDropEvent::Entered {
+                        position,
+                        paths: ExternalPaths(paths),
+                    },
+                    offer,
+                );
+            }
             let op = self.dispatch(
-                FileDropEvent::Submit {
-                    position: self.point(screen),
-                },
+                FileDropEvent::Submit { position },
                 drop_offer(keys, *effect),
             );
             *effect = DROPEFFECT(op as u32);
@@ -2229,7 +2261,7 @@ fn get_module_handle() -> HMODULE {
 
 fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
     let window_handle = window.hwnd;
-    let handler = WindowsDragDropHandler(window.clone());
+    let handler = WindowsDragDropHandler(window.clone(), RefCell::default());
     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
     // we call `RevokeDragDrop`.
     // So, it's safe to drop it here.
