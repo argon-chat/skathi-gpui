@@ -185,6 +185,10 @@ unsafe fn build_classes() {
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
+                sel!(mouseEntered:),
+                handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
                 sel!(mouseExited:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
@@ -429,17 +433,14 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
             belowWindowWithWindowNumber: 0 as NSInteger
         ];
         let hovered: *mut AnyObject = msg_send![app, windowWithWindowNumber: number];
-        if !hovered.is_null() && msg_send![hovered, isKindOfClass: NONACTIVATING_PANEL_CLASS] {
+        if !hovered.is_null()
+            && is_gpui_window(hovered)
+            && (*hovered.cast::<NSWindow>())
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel)
+        {
             let state = get_window_state(&*hovered);
-            let mut state = state.lock();
-            if state.cursor_style != style {
-                state.cursor_style = style;
-                let _: () = msg_send![
-                    state.native_window,
-                    invalidateCursorRectsForView: state.native_view.as_ptr()
-                ];
-            }
-            let _: () = msg_send![native_cursor(style), set];
+            apply_cursor_style(&state, style, true);
             return;
         }
         let active_window = if !key_window.is_null() && is_gpui_window(key_window) {
@@ -457,13 +458,25 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
                 None => return,
             },
         };
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
+        apply_cursor_style(&window_state, style, false);
+    }
+}
+
+fn apply_cursor_style(state: &Mutex<MacWindowState>, style: CursorStyle, panel_hovered: bool) {
+    let mut state = state.lock();
+    let changed = mem::replace(&mut state.cursor_style, style) != style;
+    let window = state.native_window;
+    let view = state.native_view;
+    let set_now = panel_hovered && !native_views::native_view_sets_cursor(&state);
+    drop(state);
+    // SAFETY: the live GPUI view and its window are accessed on the AppKit thread.
+    unsafe {
+        if changed {
+            let _: () = msg_send![window, invalidateCursorRectsForView: view.as_ptr()];
+        }
+        if set_now {
+            // Cursor rects are inactive on a non-key panel.
+            let _: () = msg_send![native_cursor(style), set];
         }
     }
 }
@@ -757,6 +770,7 @@ struct MacWindowState {
     // native fullscreen (`fullscreen_backdrop.rs`).
     fullscreen_backdrop: FullscreenBackdrop,
     cursor_style: CursorStyle,
+    mouse_inside: bool,
     cursor_visible: Arc<AtomicBool>,
     pointer_locked: bool,
     pointer_motion: Option<Point<Pixels>>,
@@ -784,6 +798,7 @@ struct MacWindowState {
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
+    press_click_counts: HashMap<MouseButton, usize>,
     document_drag: Option<crate::drag_source::Session>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
@@ -1377,6 +1392,7 @@ impl MacWindow {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 fullscreen_backdrop: FullscreenBackdrop::new(),
                 cursor_style: CursorStyle::Arrow,
+                mouse_inside: false,
                 cursor_visible,
                 pointer_locked: false,
                 pointer_motion: None,
@@ -1403,6 +1419,7 @@ impl MacWindow {
                 input_handler: None,
                 last_key_equivalent: None,
                 last_left_mouse_down_event: None,
+                press_click_counts: HashMap::new(),
                 document_drag: None,
                 synthetic_drag_counter: 0,
                 traffic_light_position: titlebar
@@ -2203,24 +2220,19 @@ impl PlatformWindow for MacWindow {
         visibility(&self.0.lock())
     }
 
-    // vue-native: only a nonactivating panel answers, since it is never key. See
-    // Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
-        let window = self.0.lock().native_window;
-        unsafe {
-            let panel: bool = msg_send![window, isKindOfClass: NONACTIVATING_PANEL_CLASS];
-            if !panel {
-                return false;
-            }
-            let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-            let under: NSInteger = msg_send![
-                class!(NSWindow),
-                windowNumberAtPoint: mouse,
-                belowWindowWithWindowNumber: 0 as NSInteger
-            ];
-            let own: NSInteger = msg_send![window, windowNumber];
-            under == own
-        }
+        let state = self.0.lock();
+        let window = state.native_window();
+        state.mouse_inside
+            && window
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel)
+            && window.isVisible()
+            && !window.ignoresMouseEvents()
+    }
+
+    fn set_cursor_style(&self, style: CursorStyle, _: &dyn gpui::Platform) {
+        apply_cursor_style(&self.0, style, self.is_hovered());
     }
 
     fn set_title(&mut self, title: &str) {
@@ -2922,6 +2934,10 @@ impl PlatformWindow for MacWindow {
 
     fn take_frame_presentation_target(&self) -> Option<u64> {
         self.0.lock().renderer.take_frame_presentation_target()
+    }
+
+    fn vn_next_drawable_ready(&self, size: Size<gpui::DevicePixels>) -> Arc<AtomicBool> {
+        self.0.lock().renderer.next_drawable_ready(size)
     }
 
     unsafe fn attach_native_view(
@@ -3939,6 +3955,16 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let window_height = lock.content_size().height;
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
     match native_event_type {
+        NSEventType::MouseEntered
+            if !lock
+                .native_window()
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel) =>
+        {
+            return;
+        }
+        NSEventType::MouseEntered | NSEventType::MouseMoved => lock.mouse_inside = true,
+        NSEventType::MouseExited => lock.mouse_inside = false,
         NSEventType::LeftMouseDown => {
             // AppKit owns `native_event` for the callback; retain it so the drag session can still
             // be started later, once the pointer leaves the window.
@@ -3949,9 +3975,18 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
         }
         _ => {}
     }
-    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+    let event = unsafe {
+        crate::events::view_input_from_native(
+            native_event,
+            window_height,
+            &mut lock.press_click_counts,
+        )
+    };
 
-    if lock.pointer_locked && matches!(event, Some(PlatformInput::MouseMove(_))) {
+    if lock.pointer_locked
+        && native_event_type != NSEventType::MouseEntered
+        && matches!(event, Some(PlatformInput::MouseMove(_)))
+    {
         // SAFETY: a mouse-moved or -dragged NSEvent answers `deltaX`/`deltaY` (points, y down).
         let dx: f64 = unsafe { msg_send![native_event, deltaX] };
         let dy: f64 = unsafe { msg_send![native_event, deltaY] };

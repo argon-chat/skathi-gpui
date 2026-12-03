@@ -1500,6 +1500,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// afterwards changes arrive through [`Self::on_visibility_change`].
     fn visibility(&self) -> WindowVisibility;
     fn is_hovered(&self) -> bool;
+    /// Applies a cursor resolved from this window's hitboxes.
+    fn set_cursor_style(&self, style: CursorStyle, platform: &dyn Platform) {
+        platform.set_cursor_style(style);
+    }
     fn background_appearance(&self) -> WindowBackgroundAppearance;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
@@ -1593,6 +1597,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Signals GPU completion of a transactionally presented drawable at the requested size.
+    #[cfg(target_os = "macos")]
+    fn vn_next_drawable_ready(
+        &self,
+        _size: Size<DevicePixels>,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::default()
+    }
     /// Takes the platform's target display time for the frame just drawn, in monotonic nanoseconds.
     fn take_frame_presentation_target(&self) -> Option<u64> {
         None
