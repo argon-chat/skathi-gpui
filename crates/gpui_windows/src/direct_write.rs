@@ -2368,7 +2368,15 @@ fn get_name(string: IDWriteLocalizedStrings, locale: &HSTRING) -> Result<String>
                 &mut exists as _,
             )?
         };
-        anyhow::ensure!(exists.as_bool(), "No localised string for {locale}");
+    }
+    if !exists.as_bool() {
+        // vue-native fork: a name in neither locale (a font named only in zh-TW on a zh-CN
+        // system) is still a name; without it the font is missing from the list.
+        anyhow::ensure!(
+            unsafe { string.GetCount() } > 0,
+            "No localised string for {locale}"
+        );
+        locale_name_index = 0;
     }
 
     let name_length = unsafe { string.GetStringLength(locale_name_index) }? as usize;
