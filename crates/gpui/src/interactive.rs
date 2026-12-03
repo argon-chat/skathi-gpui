@@ -691,6 +691,10 @@ pub struct ScrollEvent {
 
     /// The kind of input that produced this scroll.
     pub source: ScrollSource,
+
+    /// Whether the platform reports the deltas inverted from the device's physical movement
+    /// (macOS natural scrolling). `None` where the platform does not say.
+    pub direction_inverted_from_device: Option<bool>,
 }
 
 /// The former name of [`ScrollEvent`].

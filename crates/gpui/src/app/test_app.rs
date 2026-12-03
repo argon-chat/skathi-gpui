@@ -453,6 +453,7 @@ impl<V: 'static + Render> TestAppWindow<V> {
             modifiers: Default::default(),
             touch_phase: crate::TouchPhase::Moved,
             source: crate::ScrollSource::Pointer,
+            direction_inverted_from_device: None,
         });
     }
 

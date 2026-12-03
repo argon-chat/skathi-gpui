@@ -1140,6 +1140,7 @@ fn scroll_event(
         modifiers: Modifiers::default(),
         touch_phase,
         source: ScrollSource::Touch,
+        direction_inverted_from_device: None,
     }
 }
 

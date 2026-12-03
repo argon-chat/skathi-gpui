@@ -2746,6 +2746,7 @@ fn make_scroll_wheel_event(
         modifiers,
         touch_phase: TouchPhase::default(),
         source: gpui::ScrollSource::Pointer,
+        direction_inverted_from_device: None,
     }
 }
 

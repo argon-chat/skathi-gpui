@@ -3128,6 +3128,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 modifiers: state.modifiers,
                                 touch_phase: TouchPhase::Moved,
                                 source: ScrollSource::Pointer,
+                                direction_inverted_from_device: None,
                             });
                             drop(state);
                             window.handle_input(input);
@@ -3141,6 +3142,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                             modifiers: state.modifiers,
                             touch_phase: TouchPhase::Moved,
                             source: ScrollSource::Pointer,
+                            direction_inverted_from_device: None,
                         });
                         drop(state);
                         window.handle_input(input);
