@@ -690,6 +690,7 @@ impl WebWindowInner {
                 modifiers,
                 touch_phase: TouchPhase::Moved,
                 source: ScrollSource::Pointer,
+                direction_inverted_from_device: None,
             }));
         })
     }
