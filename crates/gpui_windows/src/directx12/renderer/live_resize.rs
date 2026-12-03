@@ -8,6 +8,17 @@ pub(super) fn buffer_size(request: [u32; 2], held: [u32; 2]) -> [u32; 2] {
     request.map(|side| side.next_multiple_of(128))
 }
 
+/// The transform a composition swap chain needs so that a `source` smaller
+/// than its `buffer` is shown at one pixel per pixel rather than stretched
+/// over the buffer's extent (see `Renderer::fit_source`).
+pub(super) fn source_transform(source: [u32; 2], buffer: [u32; 2]) -> DXGI_MATRIX_3X2_F {
+    DXGI_MATRIX_3X2_F {
+        _11: source[0] as f32 / buffer[0].max(1) as f32,
+        _22: source[1] as f32 / buffer[1].max(1) as f32,
+        ..Default::default()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Scratch {
     Layer(usize),
@@ -134,6 +145,18 @@ impl ResizeHeaps {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn a_reserved_buffer_is_scaled_back_to_its_source() {
+        let reserved = source_transform([1080, 718], [1536, 1024]);
+        assert_eq!((reserved._11, reserved._22), (1080. / 1536., 718. / 1024.));
+        assert_eq!(
+            (reserved._12, reserved._21, reserved._31, reserved._32),
+            (0., 0., 0., 0.)
+        );
+        let exact = source_transform([210, 143], [210, 143]);
+        assert_eq!((exact._11, exact._22), (1., 1.));
+    }
 
     #[::core::prelude::v1::test]
     #[ignore = "requires a native D3D12 hardware adapter; run explicitly"]

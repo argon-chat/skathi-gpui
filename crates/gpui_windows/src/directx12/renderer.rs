@@ -925,12 +925,19 @@ impl Renderer {
         if capacity != requested {
             let reserved =
                 held == Some(capacity) || self.resize_buffers(&swap_chain, capacity).is_ok();
-            if !reserved || unsafe { swap_chain.SetSourceSize(width, height) }.is_err() {
+            if !reserved
+                || self
+                    .set_source_size(&swap_chain, requested, capacity)
+                    .is_err()
+            {
                 self.resize_buffers(&swap_chain, requested)?;
             }
         } else if held != Some(requested) {
             self.resize_buffers(&swap_chain, requested)?;
-        } else if unsafe { swap_chain.SetSourceSize(width, height) }.is_err() {
+        } else if self
+            .set_source_size(&swap_chain, requested, requested)
+            .is_err()
+        {
             self.resize_buffers(&swap_chain, requested)?;
         }
         self.width = width;
@@ -945,11 +952,45 @@ impl Renderer {
         unsafe {
             chain.ResizeBuffers(BUFFERS as u32, width, height, self.format, SWAP_CHAIN_FLAGS)?;
         }
+        // ResizeBuffers makes the whole buffer the source again; a scale set
+        // for a smaller source during a live resize must go with it.
+        self.fit_source(chain, [width, height], [width, height])?;
         self.back_buffers = Self::buffers(&self.gpu, chain, width, height, self.format)?;
         // The GPU is idle, so every slot's uploads are complete. Their buffers
         // do not depend on the window size; keep them so that live resize does
         // not recreate committed upload buffers on every step.
         self.fences = [0; BUFFERS];
+        Ok(())
+    }
+
+    /// Shows the top-left `source` of `buffer`-sized back buffers at its own size.
+    fn set_source_size(
+        &self,
+        chain: &IDXGISwapChain3,
+        source: [u32; 2],
+        buffer: [u32; 2],
+    ) -> Result<()> {
+        unsafe { chain.SetSourceSize(source[0], source[1]) }?;
+        self.fit_source(chain, source, buffer)
+    }
+
+    /// A composition swap chain stretches its source rectangle over the whole
+    /// back buffer before DirectComposition places it (`DXGI_SCALING_STRETCH`
+    /// is the only scaling a composition chain takes), so a source smaller
+    /// than the buffer would be shown magnified by buffer / source. The
+    /// inverse scale keeps it at one pixel per pixel. An HWND chain stretches
+    /// the source over the client area instead, which already matches it.
+    fn fit_source(
+        &self,
+        chain: &IDXGISwapChain3,
+        source: [u32; 2],
+        buffer: [u32; 2],
+    ) -> Result<()> {
+        if self.composition.is_none() {
+            return Ok(());
+        }
+        let matrix = live_resize::source_transform(source, buffer);
+        unsafe { chain.SetMatrixTransform(&matrix) }?;
         Ok(())
     }
 
@@ -3391,8 +3432,33 @@ mod tests {
                     .GetSourceSize(&mut width, &mut height)?;
             }
             assert_eq!((width, height), (210, 143));
+            // The composition chain would stretch the 210x143 source over the
+            // 256x256 buffer; the transform shows it at its own size.
+            let transform = |renderer: &Renderer| -> Result<DXGI_MATRIX_3X2_F> {
+                let mut matrix = DXGI_MATRIX_3X2_F::default();
+                unsafe {
+                    renderer
+                        .swap_chain
+                        .as_ref()
+                        .unwrap()
+                        .GetMatrixTransform(&mut matrix)?;
+                }
+                Ok(matrix)
+            };
+            let held = (
+                renderer.back_buffers[0].width,
+                renderer.back_buffers[0].height,
+            );
+            assert_eq!(held, (256, 256));
+            let reserved_transform = transform(&renderer)?;
+            assert_eq!(
+                (reserved_transform._11, reserved_transform._22),
+                (210. / 256., 143. / 256.)
+            );
             renderer.set_present_no_wait(false);
             renderer.resize(size(DevicePixels(210), DevicePixels(143)))?;
+            let exact_transform = transform(&renderer)?;
+            assert_eq!((exact_transform._11, exact_transform._22), (1., 1.));
             let exact = capture(&mut renderer)?;
             assert_eq!(reserved.as_raw(), exact.as_raw());
             assert_ne!(exact.get_pixel(10, 70), exact.get_pixel(60, 70));
