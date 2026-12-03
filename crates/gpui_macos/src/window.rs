@@ -57,7 +57,7 @@ use objc2_foundation::{
     NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
@@ -182,6 +182,10 @@ unsafe fn build_classes() {
             );
             decl.add_method(
                 sel!(pressureChangeWithEvent:),
+                handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(mouseEntered:),
                 handle_view_event as extern "C" fn(_, Sel, *mut AnyObject),
             );
             decl.add_method(
@@ -429,17 +433,14 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
             belowWindowWithWindowNumber: 0 as NSInteger
         ];
         let hovered: *mut AnyObject = msg_send![app, windowWithWindowNumber: number];
-        if !hovered.is_null() && msg_send![hovered, isKindOfClass: NONACTIVATING_PANEL_CLASS] {
+        if !hovered.is_null()
+            && is_gpui_window(hovered)
+            && (*hovered.cast::<NSWindow>())
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel)
+        {
             let state = get_window_state(&*hovered);
-            let mut state = state.lock();
-            if state.cursor_style != style {
-                state.cursor_style = style;
-                let _: () = msg_send![
-                    state.native_window,
-                    invalidateCursorRectsForView: state.native_view.as_ptr()
-                ];
-            }
-            let _: () = msg_send![native_cursor(style), set];
+            apply_cursor_style(&state, style, true);
             return;
         }
         let active_window = if !key_window.is_null() && is_gpui_window(key_window) {
@@ -457,13 +458,25 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
                 None => return,
             },
         };
-        let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
-            window_state.cursor_style = style;
-            let _: () = msg_send![
-                window_state.native_window,
-                invalidateCursorRectsForView: window_state.native_view.as_ptr()
-            ];
+        apply_cursor_style(&window_state, style, false);
+    }
+}
+
+fn apply_cursor_style(state: &Mutex<MacWindowState>, style: CursorStyle, panel_hovered: bool) {
+    let mut state = state.lock();
+    let changed = mem::replace(&mut state.cursor_style, style) != style;
+    let window = state.native_window;
+    let view = state.native_view;
+    let set_now = panel_hovered && !native_views::native_view_sets_cursor(&state);
+    drop(state);
+    // SAFETY: the live GPUI view and its window are accessed on the AppKit thread.
+    unsafe {
+        if changed {
+            let _: () = msg_send![window, invalidateCursorRectsForView: view.as_ptr()];
+        }
+        if set_now {
+            // Cursor rects are inactive on a non-key panel.
+            let _: () = msg_send![native_cursor(style), set];
         }
     }
 }
@@ -757,6 +770,7 @@ struct MacWindowState {
     // native fullscreen (`fullscreen_backdrop.rs`).
     fullscreen_backdrop: FullscreenBackdrop,
     cursor_style: CursorStyle,
+    mouse_inside: bool,
     cursor_visible: Arc<AtomicBool>,
     pointer_locked: bool,
     pointer_motion: Option<Point<Pixels>>,
@@ -784,6 +798,7 @@ struct MacWindowState {
     input_handler: Option<PlatformInputHandler>,
     last_key_equivalent: Option<KeyDownEvent>,
     last_left_mouse_down_event: Option<Retained<AnyObject>>,
+    press_click_counts: HashMap<MouseButton, usize>,
     document_drag: Option<crate::drag_source::Session>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
@@ -1052,7 +1067,7 @@ impl MacWindowState {
 
     fn start_display_link(&mut self, window_state: &Rc<Mutex<MacWindowState>>) {
         self.stop_display_link();
-        if !self.draws() {
+        if self.closed.load(Ordering::Acquire) || !self.draws() {
             return;
         }
         let screen: *mut AnyObject = unsafe { msg_send![self.native_window, screen] };
@@ -1377,6 +1392,7 @@ impl MacWindow {
                 background_appearance: WindowBackgroundAppearance::Opaque,
                 fullscreen_backdrop: FullscreenBackdrop::new(),
                 cursor_style: CursorStyle::Arrow,
+                mouse_inside: false,
                 cursor_visible,
                 pointer_locked: false,
                 pointer_motion: None,
@@ -1403,6 +1419,7 @@ impl MacWindow {
                 input_handler: None,
                 last_key_equivalent: None,
                 last_left_mouse_down_event: None,
+                press_click_counts: HashMap::new(),
                 document_drag: None,
                 synthetic_drag_counter: 0,
                 traffic_light_position: titlebar
@@ -1728,6 +1745,9 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
+        // The native close is deferred; queued notifications can outlive the GPUI window.
+        this.closed.store(true, Ordering::Release);
+        this.request_frame_callback.take();
         // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
         // window's content view, and that content view keeps the `GPUIView` it
         // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
@@ -1741,9 +1761,10 @@ impl Drop for MacWindow {
         let window = this.own_window;
         let hosted_view = (this.native_window != window).then(|| {
             let host = mem::replace(&mut this.native_window, window);
+            // SAFETY: the foreign window still owns the view while we retain it.
+            let view = unsafe { Retained::retain(this.native_view.as_ptr()) };
             forget_foreign_host(host, mem::take(&mut this.host_observers));
-            // SAFETY: the view is live; it is kept until it is back in `window`.
-            unsafe { Retained::retain(this.native_view.as_ptr()) }
+            view
         });
         let kept_view = this.kept_view.take();
         let sheet_parent = this.sheet_parent.take();
@@ -1758,9 +1779,8 @@ impl Drop for MacWindow {
             let _: () = msg_send![window, setDelegate: ptr::null_mut::<AnyObject>()];
         }
         this.input_handler.take();
-        // A delivery task queued by `report_visibility` may still run after the
-        // GPUI window is gone; without a callback it has nothing to notify.
         this.visibility_callback.take();
+        this.activate_callback.take();
         this.foreground_executor
             .spawn(async move {
                 unsafe {
@@ -1780,6 +1800,11 @@ impl Drop for MacWindow {
             })
             .detach();
     }
+}
+
+fn live_state(state: &Mutex<MacWindowState>) -> Option<MutexGuard<'_, MacWindowState>> {
+    let guard = state.lock();
+    (!guard.closed.load(Ordering::Acquire)).then_some(guard)
 }
 
 /// Calls `f` if the window is not closed.
@@ -2203,24 +2228,19 @@ impl PlatformWindow for MacWindow {
         visibility(&self.0.lock())
     }
 
-    // vue-native: only a nonactivating panel answers, since it is never key. See
-    // Window::is_window_hovered.
     fn is_hovered(&self) -> bool {
-        let window = self.0.lock().native_window;
-        unsafe {
-            let panel: bool = msg_send![window, isKindOfClass: NONACTIVATING_PANEL_CLASS];
-            if !panel {
-                return false;
-            }
-            let mouse: NSPoint = msg_send![class!(NSEvent), mouseLocation];
-            let under: NSInteger = msg_send![
-                class!(NSWindow),
-                windowNumberAtPoint: mouse,
-                belowWindowWithWindowNumber: 0 as NSInteger
-            ];
-            let own: NSInteger = msg_send![window, windowNumber];
-            under == own
-        }
+        let state = self.0.lock();
+        let window = state.native_window();
+        state.mouse_inside
+            && window
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel)
+            && window.isVisible()
+            && !window.ignoresMouseEvents()
+    }
+
+    fn set_cursor_style(&self, style: CursorStyle, _: &dyn gpui::Platform) {
+        apply_cursor_style(&self.0, style, self.is_hovered());
     }
 
     fn set_title(&mut self, title: &str) {
@@ -2922,6 +2942,10 @@ impl PlatformWindow for MacWindow {
 
     fn take_frame_presentation_target(&self) -> Option<u64> {
         self.0.lock().renderer.take_frame_presentation_target()
+    }
+
+    fn vn_next_drawable_ready(&self, size: Size<gpui::DevicePixels>) -> Arc<AtomicBool> {
+        self.0.lock().renderer.next_drawable_ready(size)
     }
 
     unsafe fn attach_native_view(
@@ -3939,6 +3963,16 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
     let window_height = lock.content_size().height;
     let native_event_type: NSEventType = unsafe { msg_send![native_event, type] };
     match native_event_type {
+        NSEventType::MouseEntered
+            if !lock
+                .native_window()
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel) =>
+        {
+            return;
+        }
+        NSEventType::MouseEntered | NSEventType::MouseMoved => lock.mouse_inside = true,
+        NSEventType::MouseExited => lock.mouse_inside = false,
         NSEventType::LeftMouseDown => {
             // AppKit owns `native_event` for the callback; retain it so the drag session can still
             // be started later, once the pointer leaves the window.
@@ -3949,9 +3983,18 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
         }
         _ => {}
     }
-    let event = unsafe { platform_input_from_native(native_event, Some(window_height)) };
+    let event = unsafe {
+        crate::events::view_input_from_native(
+            native_event,
+            window_height,
+            &mut lock.press_click_counts,
+        )
+    };
 
-    if lock.pointer_locked && matches!(event, Some(PlatformInput::MouseMove(_))) {
+    if lock.pointer_locked
+        && native_event_type != NSEventType::MouseEntered
+        && matches!(event, Some(PlatformInput::MouseMove(_)))
+    {
         // SAFETY: a mouse-moved or -dragged NSEvent answers `deltaX`/`deltaY` (points, y down).
         let dx: f64 = unsafe { msg_send![native_event, deltaX] };
         let dy: f64 = unsafe { msg_send![native_event, deltaY] };
@@ -4142,7 +4185,9 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
         .spawn({
             let window_state = window_state.clone();
             async move {
-                let mut state = window_state.lock();
+                let Some(mut state) = live_state(&window_state) else {
+                    return;
+                };
                 let visibility = visibility(&state);
                 if state.last_visibility == Some(visibility) {
                     return;
@@ -4151,7 +4196,9 @@ fn report_visibility(window_state: &Rc<Mutex<MacWindowState>>) {
                 if let Some(mut callback) = state.visibility_callback.take() {
                     drop(state);
                     callback(visibility);
-                    window_state.lock().visibility_callback = Some(callback);
+                    if let Some(mut state) = live_state(&window_state) {
+                        state.visibility_callback = Some(callback);
+                    }
                 }
             }
         })
@@ -4172,7 +4219,9 @@ extern "C" fn window_did_change_miniaturization(this: &AnyObject, _: Sel, _: *mu
 
 // Ordering or minimizing an already covered window can leave its AppKit occlusion state unchanged.
 fn refresh_covered_window(window_state: &Rc<Mutex<MacWindowState>>) {
-    let state = window_state.lock();
+    let Some(state) = live_state(window_state) else {
+        return;
+    };
     if !state.draws_while_occluded || state.on_screen() {
         return;
     }
@@ -4181,7 +4230,9 @@ fn refresh_covered_window(window_state: &Rc<Mutex<MacWindowState>>) {
 }
 
 fn occlusion_changed(window_state: &Rc<Mutex<MacWindowState>>) {
-    let mut lock = window_state.lock();
+    let Some(mut lock) = live_state(window_state) else {
+        return;
+    };
     if lock.draws() {
         lock.move_traffic_light();
         lock.start_display_link(window_state);
@@ -4522,7 +4573,9 @@ extern "C" fn window_did_change_screen(this: &AnyObject, _: Sel, _: *mut AnyObje
 }
 
 fn screen_changed(window_state: &Rc<Mutex<MacWindowState>>) {
-    let mut lock = window_state.as_ref().lock();
+    let Some(mut lock) = live_state(window_state) else {
+        return;
+    };
     lock.start_display_link(window_state);
     drop(lock);
     // Another screen, another picture: shown in fullscreen, decoded ahead windowed.
@@ -4557,7 +4610,9 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
 
 fn key_status_changed(window_state: Rc<Mutex<MacWindowState>>, became_key: bool) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
-    let mut lock = window_state.lock();
+    let Some(mut lock) = live_state(&window_state) else {
+        return;
+    };
     let is_active = lock.native_window().isKeyWindow();
     if !is_active {
         release_pointer_lock(&mut lock);
@@ -4605,34 +4660,24 @@ fn key_status_changed(window_state: Rc<Mutex<MacWindowState>>, became_key: bool)
     // path is properly established. Without this guard, the focus state would remain unset until
     // the first mouse click, causing keybindings to be non-functional.
     if became_key && is_active {
-        let mut lock = window_state.lock();
-
-        if lock.activated_least_once {
-            if !lock.leave_to_display_link(false)
-                && let Some(mut callback) = lock.request_frame_callback.take()
-            {
-                lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(RequestFrameOptions {
+        let activated_before = mem::replace(&mut window_state.lock().activated_least_once, true);
+        if activated_before {
+            request_immediate_frame(
+                &window_state,
+                RequestFrameOptions {
                     signal_at,
                     signal_source: FrameRequestSource::NativeCallback,
                     ..Default::default()
-                });
-
-                let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                lock.resume_paced_presentation();
-                lock.start_display_link(&window_state);
-            }
-        } else {
-            lock.activated_least_once = true;
+                },
+            );
         }
     }
 
     executor
         .spawn(async move {
-            let mut lock = window_state.as_ref().lock();
+            let Some(mut lock) = live_state(&window_state) else {
+                return;
+            };
             if is_active {
                 lock.move_traffic_light();
             }
@@ -4640,7 +4685,9 @@ fn key_status_changed(window_state: Rc<Mutex<MacWindowState>>, became_key: bool)
             if let Some(mut callback) = lock.activate_callback.take() {
                 drop(lock);
                 callback(is_active);
-                window_state.lock().activate_callback = Some(callback);
+                if let Some(mut state) = live_state(&window_state) {
+                    state.activate_callback = Some(callback);
+                }
             };
         })
         .detach();
@@ -4761,27 +4808,42 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
     let window_state = unsafe { get_window_state(this) };
-    let mut lock = window_state.lock();
-    if lock.leave_to_display_link(false) {
-        return;
-    }
-    if let Some(mut callback) = lock.request_frame_callback.take() {
-        lock.renderer.set_presents_with_transaction(true);
-        lock.stop_display_link();
-        drop(lock);
-        callback(RequestFrameOptions {
+    if request_immediate_frame(
+        &window_state,
+        RequestFrameOptions {
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             ..Default::default()
-        });
-
-        let mut lock = window_state.lock();
-        lock.request_frame_callback = Some(callback);
-        lock.resume_paced_presentation();
-        lock.start_display_link(&window_state);
-        drop(lock);
+        },
+    ) {
         native_views::check_pointer_after_frame(&window_state);
     }
+}
+
+fn request_immediate_frame(
+    window_state: &Rc<Mutex<MacWindowState>>,
+    options: RequestFrameOptions,
+) -> bool {
+    let Some(mut lock) = live_state(window_state) else {
+        return false;
+    };
+    if lock.leave_to_display_link(options.force_render) {
+        return false;
+    }
+    let Some(mut callback) = lock.request_frame_callback.take() else {
+        return false;
+    };
+    lock.renderer.set_presents_with_transaction(true);
+    lock.stop_display_link();
+    drop(lock);
+    callback(options);
+    let Some(mut lock) = live_state(window_state) else {
+        return false;
+    };
+    lock.request_frame_callback = Some(callback);
+    lock.resume_paced_presentation();
+    lock.start_display_link(window_state);
+    true
 }
 
 thread_local! {
@@ -5037,34 +5099,28 @@ fn follow_moved_view(window_state: &Rc<Mutex<MacWindowState>>) {
     }
     screen_changed(window_state);
     occlusion_changed(window_state);
-    let is_key = window_state.lock().native_window().isKeyWindow();
-    key_status_changed(window_state.clone(), is_key);
-    let mut lock = window_state.lock();
-    if lock.leave_to_display_link(true) {
-        return;
-    }
-    let Some(mut callback) = lock.request_frame_callback.take() else {
+    let Some(state) = live_state(window_state) else {
         return;
     };
-    lock.renderer.set_presents_with_transaction(true);
-    lock.stop_display_link();
-    drop(lock);
-    callback(RequestFrameOptions {
-        force_render: true,
-        signal_source: FrameRequestSource::NativeCallback,
-        ..Default::default()
-    });
-    let mut lock = window_state.lock();
-    lock.request_frame_callback = Some(callback);
-    lock.resume_paced_presentation();
-    lock.start_display_link(window_state);
+    let is_key = state.native_window().isKeyWindow();
+    drop(state);
+    key_status_changed(window_state.clone(), is_key);
+    request_immediate_frame(
+        window_state,
+        RequestFrameOptions {
+            force_render: true,
+            signal_source: FrameRequestSource::NativeCallback,
+            ..Default::default()
+        },
+    );
 }
 
 extern "C" fn step(view: *mut c_void) {
     let view = view as *mut AnyObject;
     let window_state = unsafe { get_window_state(&*view) };
-    let mut lock = window_state.lock();
-
+    let Some(mut lock) = live_state(&window_state) else {
+        return;
+    };
     if let Some(mut callback) = lock.request_frame_callback.take() {
         let signal = match &lock.frame_source {
             FrameSource::DisplayLink(Some(frame_source)) => frame_source.take_signal(),
@@ -5080,7 +5136,11 @@ extern "C" fn step(view: *mut c_void) {
             signal_source,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let Some(mut lock) = live_state(&window_state) else {
+            return;
+        };
+        lock.request_frame_callback = Some(callback);
+        drop(lock);
         native_views::check_pointer_after_frame(&window_state);
     }
 }
@@ -5088,7 +5148,9 @@ extern "C" fn step(view: *mut c_void) {
 const METAL_LINK_STALL: Duration = Duration::from_millis(500);
 
 fn leave_stalled_metal_link(window_state: &Rc<Mutex<MacWindowState>>, updates: u64) {
-    let mut lock = window_state.lock();
+    let Some(mut lock) = live_state(window_state) else {
+        return;
+    };
     let FrameSource::Metal(metal_frames) = &lock.frame_source else {
         return;
     };
@@ -5117,7 +5179,9 @@ fn metal_frame(
     update: &objc2_quartz_core::CAMetalDisplayLinkUpdate,
 ) {
     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);
-    let mut lock = window_state.lock();
+    let Some(mut lock) = live_state(window_state) else {
+        return;
+    };
     let FrameSource::Metal(metal_frames) = &lock.frame_source else {
         return;
     };
@@ -5144,10 +5208,13 @@ fn metal_frame(
         ..Default::default()
     });
     let mut lock = window_state.lock();
-    lock.request_frame_callback = Some(callback);
     // A frame with nothing to draw leaves its drawable unused; releasing it
     // lets the link hand it out again.
     let used_drawable = lock.renderer.set_frame_drawable(None).is_none();
+    if lock.closed.load(Ordering::Acquire) {
+        return;
+    }
+    lock.request_frame_callback = Some(callback);
     metal_frames.end_frame(used_drawable);
     drop(lock);
     native_views::check_pointer_after_frame(window_state);

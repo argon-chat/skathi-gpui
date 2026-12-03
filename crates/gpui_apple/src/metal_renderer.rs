@@ -38,6 +38,10 @@ use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
+use std::sync::{
+    Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
@@ -168,6 +172,7 @@ pub struct MetalRenderer {
     /// vue-native: when the display link's drawable for this frame is to reach the screen.
     frame_target: Option<u64>,
     submitted_target: Option<u64>,
+    drawable_ready: Option<(Size<DevicePixels>, Weak<AtomicBool>)>,
     /// vue-native: the screen's refresh interval, in nanoseconds.
     refresh_ns: u64,
     /// vue-native: the format the pipelines draw, the layer's (`BGRA8Unorm`, or `RGBA16Float`
@@ -428,6 +433,7 @@ impl MetalRenderer {
             presented: Arc::default(),
             frame_target: None,
             submitted_target: None,
+            drawable_ready: None,
             refresh_ns: 16_666_667,
             target_format: MTLPixelFormat::BGRA8Unorm,
             spare_pipelines: None,
@@ -595,6 +601,43 @@ impl MetalRenderer {
         self.submitted_target.take()
     }
 
+    /// Arms a one-shot transactional present. Dropping the token cancels the request.
+    pub fn next_drawable_ready(&mut self, size: Size<DevicePixels>) -> Arc<AtomicBool> {
+        let ready = Arc::new(AtomicBool::new(false));
+        self.drawable_ready = Some((size, Arc::downgrade(&ready)));
+        ready
+    }
+
+    fn signal_drawable_ready(
+        &mut self,
+        size: Size<DevicePixels>,
+        command: &ProtocolObject<dyn MTLCommandBuffer>,
+    ) -> bool {
+        let Some((expected, ready)) = &self.drawable_ready else {
+            return false;
+        };
+        let Some(ready) = ready.upgrade().filter(|r| !r.load(Ordering::Acquire)) else {
+            self.drawable_ready = None;
+            return false;
+        };
+        if *expected != size {
+            return false;
+        }
+        let done = RcBlock::new(
+            move |buffer: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                // SAFETY: Metal passes this command buffer to its own completion handler.
+                if unsafe { buffer.as_ref() }.status()
+                    == objc2_metal::MTLCommandBufferStatus::Completed
+                {
+                    ready.store(true, Ordering::Release);
+                }
+            },
+        );
+        // SAFETY: Metal copies the block, which owns its signal until completion.
+        unsafe { command.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        true
+    }
+
     /// vue-native: the refresh interval of the screen the layer is on.
     pub fn set_refresh_interval(&mut self, interval: std::time::Duration) {
         if !interval.is_zero() {
@@ -716,13 +759,20 @@ impl MetalRenderer {
             }
         };
         self.report_present(&layer, &drawable, target);
-        if self.presents_with_transaction {
+        let reveal = self.signal_drawable_ready(viewport_size, &command_buffer);
+        if reveal && !self.presents_with_transaction {
+            layer.setPresentsWithTransaction(true);
+        }
+        if self.presents_with_transaction || reveal {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
             drawable.present();
         } else {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
+        }
+        if reveal && !self.presents_with_transaction {
+            layer.setPresentsWithTransaction(false);
         }
         self.submitted_target = link_target;
         scene.vn_submit_underlays();
@@ -2784,6 +2834,42 @@ mod tests {
         for (width, height) in [(0, 0), (0, 64), (64, 0)] {
             renderer.update_drawable_size(size(DevicePixels(width), DevicePixels(height)));
             assert!(renderer.render_to_image(&Scene::default()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drawable_readiness_requires_a_completed_frame_of_the_requested_size() -> Result<()> {
+        let mut renderer = MetalRenderer::new(Default::default(), false, false)?;
+        let initial = size(DevicePixels(64), DevicePixels(64));
+        let wanted = size(DevicePixels(48), DevicePixels(32));
+        renderer.update_drawable_size(initial);
+        let layer = renderer.layer().context("no layer")?.retain();
+        let stale = layer.nextDrawable().context("old drawable")?;
+        renderer.update_drawable_size(wanted);
+        renderer.set_display_link_attached(true);
+        let ready = renderer.next_drawable_ready(wanted);
+        renderer.draw(&Scene::default());
+        assert!(!ready.load(Ordering::Acquire));
+        renderer.set_frame_drawable(Some(stale));
+        renderer.draw(&Scene::default());
+        let drain = renderer
+            .command_queue
+            .commandBuffer()
+            .context("queue fence")?;
+        drain.commit();
+        drain.waitUntilCompleted();
+        assert!(!ready.load(Ordering::Acquire));
+
+        renderer.set_frame_drawable(Some(layer.nextDrawable().context("new drawable")?));
+        renderer.draw(&Scene::default());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready.load(Ordering::Acquire) {
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "matching drawable did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(())
     }

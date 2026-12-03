@@ -1,3 +1,6 @@
+mod live_resize;
+use live_resize::{ResizeHeaps, Scratch};
+
 use super::{
     DirectXDevices,
     atlas::{Atlas, AtlasTexture},
@@ -349,7 +352,10 @@ struct Target {
     format: DXGI_FORMAT,
     width: u32,
     height: u32,
-    state: Mutex<D3D12_RESOURCE_STATES>,
+    // The target stays in the submission's retained resources until its fence passes.
+    heap: Option<ID3D12Heap>,
+    // None until the new placed resource's aliasing barrier and clear have been recorded.
+    state: Mutex<Option<D3D12_RESOURCE_STATES>>,
 }
 impl Target {
     fn from_resource_in(
@@ -360,7 +366,7 @@ impl Target {
         height: u32,
         samples: u32,
         state: D3D12_RESOURCE_STATES,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Self> {
         let rtv_heap: ID3D12DescriptorHeap = unsafe {
             device
                 .device
@@ -392,14 +398,15 @@ impl Target {
                 rtv_heap.GetCPUDescriptorHandleForHeapStart(),
             );
         }
-        Ok(Arc::new(Self {
+        Ok(Self {
             resource,
             rtv_heap,
             format,
             width,
             height,
-            state: Mutex::new(state),
-        }))
+            heap: None,
+            state: Mutex::new(Some(state)),
+        })
     }
     fn new_in(
         device: &Device,
@@ -425,6 +432,7 @@ impl Target {
             samples,
             D3D12_RESOURCE_STATE_COMMON,
         )
+        .map(Arc::new)
     }
     fn rtv(&self) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() }
@@ -440,8 +448,12 @@ impl Target {
             .original
             .entry(Arc::as_ptr(self) as usize)
             .or_insert_with(|| (self.clone(), *old));
-        transition(list, &self.resource, *old, state);
-        *old = state;
+        let before = old.unwrap_or_else(|| {
+            live_resize::activate(list, self);
+            D3D12_RESOURCE_STATE_RENDER_TARGET
+        });
+        transition(list, &self.resource, before, state);
+        *old = Some(state);
     }
     fn sampled(&self) -> AtlasTexture {
         AtlasTexture {
@@ -453,7 +465,7 @@ impl Target {
     }
 }
 struct StateChanges {
-    original: HashMap<usize, (Arc<Target>, D3D12_RESOURCE_STATES)>,
+    original: HashMap<usize, (Arc<Target>, Option<D3D12_RESOURCE_STATES>)>,
     committed: bool,
 }
 impl StateChanges {
@@ -571,6 +583,7 @@ struct Renderer {
     composition: Option<Composition>,
     back_buffers: Vec<Arc<Target>>,
     fences: [u64; BUFFERS],
+    resize_heaps: Option<ResizeHeaps>,
     width: u32,
     height: u32,
     skip_draws: bool,
@@ -735,6 +748,7 @@ impl Renderer {
             composition,
             back_buffers,
             fences: [0; BUFFERS],
+            resize_heaps: None,
             width: 1,
             height: 1,
             skip_draws: false,
@@ -777,6 +791,7 @@ impl Renderer {
                     1,
                     D3D12_RESOURCE_STATE_PRESENT,
                 )
+                .map(Arc::new)
             })
             .collect()
     }
@@ -846,6 +861,9 @@ impl Renderer {
     }
     pub(crate) fn set_present_no_wait(&mut self, enabled: bool) {
         self.present_no_wait = enabled;
+        if !enabled && self.resize_heaps.take().is_some() {
+            self.clear_scratch();
+        }
     }
     pub(crate) fn mark_drawable(&mut self) {
         self.skip_draws = false;
@@ -865,11 +883,8 @@ impl Renderer {
         self.back_buffers.clear();
         self.latency.take();
         self.swap_chain.take();
-        self.layers.clear();
-        self.snapshot = None;
-        self.underlaid = None;
-        self.blur.clear();
-        self.linear.clear();
+        self.clear_scratch();
+        self.resize_heaps = None;
         self.effect_textures.clear();
         let mut replacement = crate::try_to_recover_from_device_lost(|| {
             let mut replacement = Self::new(self.hwnd, devices, self.disable_direct_composition)?;
@@ -890,39 +905,102 @@ impl Renderer {
     pub(crate) fn resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
-        if [width, height] == [self.width, self.height] {
+        let held = self.back_buffers.first().map(|t| [t.width, t.height]);
+        let requested = [width, height];
+        if requested == [self.width, self.height]
+            && (self.present_no_wait || held == Some(requested))
+        {
             return Ok(());
         }
+        let capacity = if self.present_no_wait {
+            self.resize_heaps.get_or_insert_with(Default::default);
+            live_resize::buffer_size(requested, held.unwrap_or(requested))
+        } else {
+            requested
+        };
+        let swap_chain = self
+            .swap_chain
+            .clone()
+            .context("D3D12 swap chain unavailable during recovery")?;
+        if capacity != requested {
+            let reserved =
+                held == Some(capacity) || self.resize_buffers(&swap_chain, capacity).is_ok();
+            if !reserved
+                || self
+                    .set_source_size(&swap_chain, requested, capacity)
+                    .is_err()
+            {
+                self.resize_buffers(&swap_chain, requested)?;
+            }
+        } else if held != Some(requested) {
+            self.resize_buffers(&swap_chain, requested)?;
+        } else if self
+            .set_source_size(&swap_chain, requested, requested)
+            .is_err()
+        {
+            self.resize_buffers(&swap_chain, requested)?;
+        }
+        self.width = width;
+        self.height = height;
+        self.clear_scratch();
+        Ok(())
+    }
+
+    fn resize_buffers(&mut self, chain: &IDXGISwapChain3, [width, height]: [u32; 2]) -> Result<()> {
         self.gpu.wait_idle()?;
         self.back_buffers.clear();
         unsafe {
-            self.swap_chain
-                .as_ref()
-                .context("D3D12 swap chain unavailable during recovery")?
-                .ResizeBuffers(BUFFERS as u32, width, height, self.format, SWAP_CHAIN_FLAGS)?;
+            chain.ResizeBuffers(BUFFERS as u32, width, height, self.format, SWAP_CHAIN_FLAGS)?;
         }
-        self.back_buffers = Self::buffers(
-            &self.gpu,
-            self.swap_chain
-                .as_ref()
-                .context("D3D12 swap chain missing")?,
-            width,
-            height,
-            self.format,
-        )?;
-        self.width = width;
-        self.height = height;
+        // ResizeBuffers makes the whole buffer the source again; a scale set
+        // for a smaller source during a live resize must go with it.
+        self.fit_source(chain, [width, height], [width, height])?;
+        self.back_buffers = Self::buffers(&self.gpu, chain, width, height, self.format)?;
         // The GPU is idle, so every slot's uploads are complete. Their buffers
         // do not depend on the window size; keep them so that live resize does
         // not recreate committed upload buffers on every step.
         self.fences = [0; BUFFERS];
+        Ok(())
+    }
+
+    /// Shows the top-left `source` of `buffer`-sized back buffers at its own size.
+    fn set_source_size(
+        &self,
+        chain: &IDXGISwapChain3,
+        source: [u32; 2],
+        buffer: [u32; 2],
+    ) -> Result<()> {
+        unsafe { chain.SetSourceSize(source[0], source[1]) }?;
+        self.fit_source(chain, source, buffer)
+    }
+
+    /// A composition swap chain stretches its source rectangle over the whole
+    /// back buffer before DirectComposition places it (`DXGI_SCALING_STRETCH`
+    /// is the only scaling a composition chain takes), so a source smaller
+    /// than the buffer would be shown magnified by buffer / source. The
+    /// inverse scale keeps it at one pixel per pixel. An HWND chain stretches
+    /// the source over the client area instead, which already matches it.
+    fn fit_source(
+        &self,
+        chain: &IDXGISwapChain3,
+        source: [u32; 2],
+        buffer: [u32; 2],
+    ) -> Result<()> {
+        if self.composition.is_none() {
+            return Ok(());
+        }
+        let matrix = live_resize::source_transform(source, buffer);
+        unsafe { chain.SetMatrixTransform(&matrix) }?;
+        Ok(())
+    }
+
+    fn clear_scratch(&mut self) {
         self.layers.clear();
         self.snapshot = None;
         self.underlaid = None;
         self.blur.clear();
         self.linear.clear();
         self.hdr_scene = None;
-        Ok(())
     }
     pub(crate) fn draw(
         &mut self,
@@ -931,6 +1009,17 @@ impl Renderer {
     ) -> Result<bool> {
         if self.skip_draws || self.uploads_failed {
             return Ok(false);
+        }
+        if !self.present_no_wait
+            && self
+                .back_buffers
+                .first()
+                .is_some_and(|target| (target.width, target.height) != (self.width, self.height))
+        {
+            self.resize(size(
+                DevicePixels(self.width as i32),
+                DevicePixels(self.height as i32),
+            ))?;
         }
         self.apply_hdr_output()?;
         let _profile = crate::profiling::span(self.hwnd.0 as usize, "native", "D3D12 draw");
@@ -1106,12 +1195,13 @@ impl Renderer {
                     .as_ref()
                     .is_some_and(|scene| scene.width == self.width && scene.height == self.height);
                 if !fits {
-                    self.hdr_scene = Some(Target::new_in(
+                    self.hdr_scene = Some(ResizeHeaps::target(
+                        self.resize_heaps.as_mut(),
+                        Scratch::Hdr,
                         &self.gpu,
                         HDR_FORMAT,
                         self.width,
                         self.height,
-                        1,
                     )?);
                 }
                 let scene_target = self.hdr_scene.clone().context("HDR scene target missing")?;
@@ -1301,6 +1391,7 @@ impl Renderer {
                 width: self.width,
                 height: self.height,
                 layers: &mut self.layers,
+                resize_heaps: self.resize_heaps.as_mut(),
                 snapshot: &mut self.snapshot,
                 underlaid: &mut self.underlaid,
                 blur: &mut self.blur,
@@ -1319,7 +1410,9 @@ impl Renderer {
                 [0.0; 4]
             };
             unsafe {
-                list.ClearRenderTargetView(target.rtv(), &clear, None);
+                let viewport = [full_rect(self.width, self.height)];
+                let padded = (target.width, target.height) != (self.width, self.height);
+                list.ClearRenderTargetView(target.rtv(), &clear, padded.then_some(&viewport));
             }
             encoding.group(0, 0)?;
             let target = match &output {
@@ -1592,8 +1685,23 @@ impl Renderer {
                         },
                     },
                 );
+                let viewport = D3D12_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: self.width,
+                    bottom: self.height,
+                    back: 1,
+                };
                 unsafe {
-                    list.CopyTextureRegion(destination.raw(), 0, 0, 0, source.raw(), None);
+                    list.CopyTextureRegion(
+                        destination.raw(),
+                        0,
+                        0,
+                        0,
+                        source.raw(),
+                        Some(&viewport),
+                    );
                 }
                 Ok(())
             },
@@ -2041,6 +2149,7 @@ struct Encoding<'a> {
     width: u32,
     height: u32,
     layers: &'a mut Vec<Arc<Target>>,
+    resize_heaps: Option<&'a mut ResizeHeaps>,
     snapshot: &'a mut Option<Arc<Target>>,
     underlaid: &'a mut Option<Arc<Target>>,
     blur: &'a mut Vec<Arc<Target>>,
@@ -2068,7 +2177,7 @@ impl Encoding<'_> {
         scene.to(self.list, SHADER_READ, self.changes);
         retain(&self.retained, scene.clone());
         self.target = output.clone();
-        self.clip = full_rect(output.width, output.height);
+        self.clip = full_rect(self.width, self.height);
         self.bind_target(output)?;
         let dummy = self.data.dummy;
         self.draw_pipeline_textures(
@@ -2083,20 +2192,29 @@ impl Encoding<'_> {
     /// Binds a window-sized target, scissored to the current clip.
     fn bind_target(&mut self, target: &Arc<Target>) -> Result<()> {
         let clip = self.clip;
-        self.bind_target_rect(target, clip)
+        self.bind_viewport(target, clip, self.width, self.height)
     }
     fn bind_target_rect(&mut self, target: &Arc<Target>, rect: RECT) -> Result<()> {
+        self.bind_viewport(target, rect, target.width, target.height)
+    }
+    fn bind_viewport(
+        &mut self,
+        target: &Arc<Target>,
+        rect: RECT,
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
         target.to(self.list, D3D12_RESOURCE_STATE_RENDER_TARGET, self.changes);
         retain(&self.retained, target.clone());
-        let rect = intersect(rect, full_rect(target.width, target.height));
+        let rect = intersect(rect, full_rect(width, height));
         unsafe {
             self.list
                 .OMSetRenderTargets(1, Some(&target.rtv()), false, None);
             self.list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
-                Width: target.width as f32,
-                Height: target.height as f32,
+                Width: width as f32,
+                Height: height as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]);
@@ -2382,12 +2500,13 @@ impl Encoding<'_> {
             "D3D12 isolated layer nesting exceeds {MAX_LAYER_DEPTH}"
         );
         while self.layers.len() <= depth {
-            self.layers.push(Target::new_in(
+            self.layers.push(ResizeHeaps::target(
+                self.resize_heaps.as_deref_mut(),
+                Scratch::Layer(self.layers.len()),
                 self.gpu,
                 self.format,
                 self.width,
                 self.height,
-                1,
             )?);
         }
         let target = self
@@ -2653,34 +2772,37 @@ impl Encoding<'_> {
     fn ensure_linear(&mut self, levels: usize) -> Result<()> {
         while self.linear.len() <= levels {
             let divisor = 2u32.saturating_pow(self.linear.len() as u32);
-            self.linear.push(Target::new_in(
+            self.linear.push(ResizeHeaps::target(
+                self.resize_heaps.as_deref_mut(),
+                Scratch::Linear(self.linear.len()),
                 self.gpu,
                 HDR_FORMAT,
                 (self.width / divisor).max(1),
                 (self.height / divisor).max(1),
-                1,
             )?);
         }
         Ok(())
     }
     fn ensure_blur(&mut self, levels: usize) -> Result<()> {
         if self.snapshot.is_none() {
-            *self.snapshot = Some(Target::new_in(
+            *self.snapshot = Some(ResizeHeaps::target(
+                self.resize_heaps.as_deref_mut(),
+                Scratch::Snapshot,
                 self.gpu,
                 self.format,
                 self.width,
                 self.height,
-                1,
             )?);
         }
         while self.blur.len() < levels {
             let divisor = 2u32.saturating_pow((self.blur.len() + 1) as u32);
-            self.blur.push(Target::new_in(
+            self.blur.push(ResizeHeaps::target(
+                self.resize_heaps.as_deref_mut(),
+                Scratch::Blur(self.blur.len()),
                 self.gpu,
                 self.format,
                 (self.width / divisor).max(1),
                 (self.height / divisor).max(1),
-                1,
             )?);
         }
         Ok(())
@@ -2713,7 +2835,9 @@ impl Encoding<'_> {
             .to(self.list, D3D12_RESOURCE_STATE_COPY_SOURCE, self.changes);
         snapshot.to(self.list, D3D12_RESOURCE_STATE_COPY_DEST, self.changes);
         retain(&self.retained, snapshot.clone());
-        if region == full {
+        if region == full
+            && (self.target.width, self.target.height) == (snapshot.width, snapshot.height)
+        {
             unsafe {
                 self.list
                     .CopyResource(&snapshot.resource, &self.target.resource);
@@ -2810,12 +2934,13 @@ impl Encoding<'_> {
         underlays: &[&VnUnderlay],
     ) -> Result<AtlasTexture> {
         if self.underlaid.is_none() {
-            *self.underlaid = Some(Target::new_in(
+            *self.underlaid = Some(ResizeHeaps::target(
+                self.resize_heaps.as_deref_mut(),
+                Scratch::Underlaid,
                 self.gpu,
                 self.format,
                 self.width,
                 self.height,
-                1,
             )?);
         }
         let underlaid = self
@@ -3220,6 +3345,139 @@ impl DirectXRenderer {
 mod tests {
     use super::*;
 
+    #[::core::prelude::v1::test]
+    #[ignore = "requires a Windows compositor and D3D12; run explicitly"]
+    fn native_live_resize_reuses_buffers_and_scratch_memory_with_pixel_exact_output() -> Result<()>
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+        use windows::core::w;
+
+        let devices = DirectXDevices::new()?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        let check = || -> Result<()> {
+            let mut renderer = Renderer::new(hwnd, &devices, false)?;
+            let mut scene = Scene::default();
+            let content_mask = mask(256., 256.);
+            scene.insert_primitive(quad(
+                bounds(0., 0., 256., 256.),
+                rgb(0x67108d),
+                content_mask,
+            ));
+            scene.insert_primitive(quad(
+                bounds(35., 0., 51., 256.),
+                rgb(0xffcc00),
+                content_mask,
+            ));
+            scene.insert_primitive(BackdropBlurRect {
+                bounds: bounds(0., 0., 256., 256.),
+                content_mask,
+                blur_radius: ScaledPixels(10.),
+                ..Default::default()
+            });
+            scene.finish();
+            let capture = |renderer: &mut Renderer| -> Result<_> {
+                let target = renderer.back_buffers[0].clone();
+                let mut uploads = UploadPool::default();
+                uploads.begin(renderer.gpu.completed_value(), 0)?;
+                renderer.render(
+                    &scene,
+                    WindowBackgroundAppearance::Opaque,
+                    target.clone(),
+                    true,
+                    &mut uploads,
+                )?;
+                uploads.finish();
+                renderer.capture_target(target)
+            };
+            renderer.set_present_no_wait(true);
+            renderer.resize(size(DevicePixels(201), DevicePixels(135)))?;
+            capture(&mut renderer)?;
+            let buffer = renderer.back_buffers[0].resource.as_raw();
+            let heap = renderer
+                .snapshot
+                .as_ref()
+                .and_then(|t| t.heap.clone())
+                .context("scratch heap")?;
+            renderer.resize(size(DevicePixels(210), DevicePixels(143)))?;
+            let reserved = capture(&mut renderer)?;
+            assert_eq!(renderer.back_buffers[0].resource.as_raw(), buffer);
+            assert_eq!(
+                renderer.snapshot.as_ref().and_then(|t| t.heap.as_ref()),
+                Some(&heap)
+            );
+            let mut width = 0;
+            let mut height = 0;
+            unsafe {
+                renderer
+                    .swap_chain
+                    .as_ref()
+                    .unwrap()
+                    .GetSourceSize(&mut width, &mut height)?;
+            }
+            assert_eq!((width, height), (210, 143));
+            // The composition chain would stretch the 210x143 source over the
+            // 256x256 buffer; the transform shows it at its own size.
+            let transform = |renderer: &Renderer| -> Result<DXGI_MATRIX_3X2_F> {
+                let mut matrix = DXGI_MATRIX_3X2_F::default();
+                unsafe {
+                    renderer
+                        .swap_chain
+                        .as_ref()
+                        .unwrap()
+                        .GetMatrixTransform(&mut matrix)?;
+                }
+                Ok(matrix)
+            };
+            let held = (
+                renderer.back_buffers[0].width,
+                renderer.back_buffers[0].height,
+            );
+            assert_eq!(held, (256, 256));
+            let reserved_transform = transform(&renderer)?;
+            assert_eq!(
+                (reserved_transform._11, reserved_transform._22),
+                (210. / 256., 143. / 256.)
+            );
+            renderer.set_present_no_wait(false);
+            renderer.resize(size(DevicePixels(210), DevicePixels(143)))?;
+            let exact_transform = transform(&renderer)?;
+            assert_eq!((exact_transform._11, exact_transform._22), (1., 1.));
+            let exact = capture(&mut renderer)?;
+            assert_eq!(reserved.as_raw(), exact.as_raw());
+            assert_ne!(exact.get_pixel(10, 70), exact.get_pixel(60, 70));
+            assert_eq!(
+                (
+                    renderer.back_buffers[0].width,
+                    renderer.back_buffers[0].height
+                ),
+                (210, 143)
+            );
+            Ok(())
+        };
+        let result = check();
+        unsafe {
+            DestroyWindow(hwnd)?;
+        }
+        result
+    }
+
     thread_local! {
         /// Forces whole-window backdrops to produce a region-test reference.
         pub(super) static FULL_WINDOW_BACKDROP: std::cell::Cell<bool> =
@@ -3398,6 +3656,7 @@ mod tests {
             composition: None,
             back_buffers: Vec::new(),
             fences: [0; BUFFERS],
+            resize_heaps: None,
             width,
             height,
             skip_draws: false,

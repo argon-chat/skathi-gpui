@@ -5,7 +5,7 @@ use gpui::{
     PlatformInput, Point, PressureStage, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point,
     px,
 };
-use std::cell::Cell;
+use std::{cell::Cell, collections::HashMap};
 
 thread_local! {
     pub(crate) static HAS_FORCE_TOUCH: Cell<bool> = const { Cell::new(false) };
@@ -253,6 +253,46 @@ pub(crate) unsafe fn modifier_key(native_event: *mut AnyObject) -> Option<Platfo
     ))
 }
 
+fn mouse_button(event: &NSEvent, kind: NSEventType) -> Option<MouseButton> {
+    let number = match kind {
+        NSEventType::LeftMouseDown | NSEventType::LeftMouseUp | NSEventType::LeftMouseDragged => 0,
+        NSEventType::RightMouseDown
+        | NSEventType::RightMouseUp
+        | NSEventType::RightMouseDragged => 1,
+        _ => event.buttonNumber(),
+    };
+    match number {
+        0 => Some(MouseButton::Left),
+        1 => Some(MouseButton::Right),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::Navigate(NavigationDirection::Back)),
+        4 => Some(MouseButton::Navigate(NavigationDirection::Forward)),
+        _ => None,
+    }
+}
+
+pub(crate) unsafe fn view_input_from_native(
+    native_event: *mut AnyObject,
+    window_height: Pixels,
+    press_counts: &mut HashMap<MouseButton, usize>,
+) -> Option<PlatformInput> {
+    let mut event = unsafe { platform_input_from_native(native_event, Some(window_height)) }?;
+    match &mut event {
+        PlatformInput::MouseDown(down) => {
+            press_counts.insert(down.button, down.click_count);
+        }
+        PlatformInput::MouseUp(up) => {
+            let pressed = press_counts.remove(&up.button);
+            // AppKit reports zero after a drag. GPUI reserves zero for loss of capture.
+            if up.click_count == 0 {
+                up.click_count = pressed.unwrap_or(1).max(1);
+            }
+        }
+        _ => {}
+    }
+    Some(event)
+}
+
 pub(crate) unsafe fn platform_input_from_native(
     native_event: *mut AnyObject,
     window_height: Option<Pixels>,
@@ -294,15 +334,7 @@ pub(crate) unsafe fn platform_input_from_native(
             NSEventType::LeftMouseDown
             | NSEventType::RightMouseDown
             | NSEventType::OtherMouseDown => {
-                let button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
-                };
+                let button = mouse_button(native_event, event_type)?;
                 window_height.map(|window_height| {
                     PlatformInput::MouseDown(MouseDownEvent {
                         button,
@@ -318,15 +350,7 @@ pub(crate) unsafe fn platform_input_from_native(
                 })
             }
             NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp => {
-                let button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
-                };
+                let button = mouse_button(native_event, event_type)?;
 
                 window_height.map(|window_height| {
                     PlatformInput::MouseUp(MouseUpEvent {
@@ -442,15 +466,7 @@ pub(crate) unsafe fn platform_input_from_native(
             NSEventType::LeftMouseDragged
             | NSEventType::RightMouseDragged
             | NSEventType::OtherMouseDragged => {
-                let pressed_button = match native_event.buttonNumber() {
-                    0 => MouseButton::Left,
-                    1 => MouseButton::Right,
-                    2 => MouseButton::Middle,
-                    3 => MouseButton::Navigate(NavigationDirection::Back),
-                    4 => MouseButton::Navigate(NavigationDirection::Forward),
-                    // Other mouse buttons aren't tracked currently
-                    _ => return None,
-                };
+                let pressed_button = mouse_button(native_event, event_type)?;
 
                 window_height.map(|window_height| {
                     PlatformInput::MouseMove(MouseMoveEvent {
@@ -463,16 +479,18 @@ pub(crate) unsafe fn platform_input_from_native(
                     })
                 })
             }
-            NSEventType::MouseMoved => window_height.map(|window_height| {
-                PlatformInput::MouseMove(MouseMoveEvent {
-                    position: point(
-                        px(native_event.locationInWindow().x as f32),
-                        window_height - px(native_event.locationInWindow().y as f32),
-                    ),
-                    pressed_button: None,
-                    modifiers: read_modifiers(native_event),
+            NSEventType::MouseEntered | NSEventType::MouseMoved => {
+                window_height.map(|window_height| {
+                    PlatformInput::MouseMove(MouseMoveEvent {
+                        position: point(
+                            px(native_event.locationInWindow().x as f32),
+                            window_height - px(native_event.locationInWindow().y as f32),
+                        ),
+                        pressed_button: None,
+                        modifiers: read_modifiers(native_event),
+                    })
                 })
-            }),
+            }
             NSEventType::TabletProximity => note_proximity(native_event),
             NSEventType::MouseExited => window_height.map(|window_height| {
                 PlatformInput::MouseExited(MouseExitEvent {
@@ -569,10 +587,14 @@ pub(crate) unsafe fn with_pen(native_event: *mut AnyObject, input: PlatformInput
         let Some(native_event) = native_event.cast::<NSEvent>().as_ref() else {
             return input;
         };
-        if !matches!(
-            input,
-            PlatformInput::MouseDown(_) | PlatformInput::MouseUp(_) | PlatformInput::MouseMove(_)
-        ) {
+        if native_event.r#type() == NSEventType::MouseEntered
+            || !matches!(
+                input,
+                PlatformInput::MouseDown(_)
+                    | PlatformInput::MouseUp(_)
+                    | PlatformInput::MouseMove(_)
+            )
+        {
             return input;
         }
         let subtype = native_event.subtype();
@@ -632,6 +654,82 @@ pub(crate) unsafe fn with_pen(native_event: *mut AnyObject, input: PlatformInput
                 history: Vec::new(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::*;
+    use objc2::rc::Retained;
+    use objc2_core_graphics::{CGEvent, CGEventField, CGEventType, CGMouseButton};
+    use objc2_foundation::NSPoint;
+
+    #[test]
+    fn appkit_drag_release_uses_its_buttons_press_count() {
+        use CGEventType as Kind;
+        let back = MouseButton::Navigate(NavigationDirection::Back);
+        let mut press_counts = HashMap::new();
+        objc2::rc::autoreleasepool(|_| {
+            for (kind, number, clicks, button, expected) in [
+                (Kind::LeftMouseDown, 0, 2, MouseButton::Left, 2),
+                (Kind::RightMouseDown, 1, 1, MouseButton::Right, 1),
+                (Kind::OtherMouseDown, 3, 3, back, 3),
+                (Kind::OtherMouseDragged, 3, 0, back, 0),
+                (Kind::RightMouseUp, 1, 0, MouseButton::Right, 1),
+                (Kind::LeftMouseUp, 0, 0, MouseButton::Left, 2),
+                (Kind::OtherMouseUp, 3, 0, back, 3),
+                (Kind::LeftMouseUp, 0, 0, MouseButton::Left, 1),
+                (Kind::LeftMouseDown, 0, 1, MouseButton::Left, 1),
+                (Kind::LeftMouseUp, 0, 3, MouseButton::Left, 3),
+            ] {
+                let cg =
+                    CGEvent::new_mouse_event(None, kind, NSPoint::default(), CGMouseButton(number))
+                        .expect("CGEventCreateMouseEvent");
+                CGEvent::set_integer_value_field(
+                    Some(&cg),
+                    CGEventField::MouseEventButtonNumber,
+                    number.into(),
+                );
+                CGEvent::set_integer_value_field(
+                    Some(&cg),
+                    CGEventField::MouseEventClickState,
+                    clicks,
+                );
+                let event = NSEvent::eventWithCGEvent(&cg).expect("eventWithCGEvent:");
+                assert_eq!(event.r#type().0, kind.0 as usize);
+                assert_eq!(event.buttonNumber(), number as isize);
+                if kind != Kind::OtherMouseDragged {
+                    assert_eq!(
+                        event.clickCount(),
+                        clicks as isize,
+                        "AppKit fixture {kind:?}"
+                    );
+                }
+                // SAFETY: the retained NSEvent lives through its translation.
+                let input = unsafe {
+                    view_input_from_native(
+                        Retained::as_ptr(&event).cast_mut().cast(),
+                        px(100.0),
+                        &mut press_counts,
+                    )
+                }
+                .expect("tracked mouse button");
+                match (kind, input) {
+                    (
+                        Kind::LeftMouseDown | Kind::RightMouseDown | Kind::OtherMouseDown,
+                        PlatformInput::MouseDown(e),
+                    ) => assert_eq!((e.button, e.click_count), (button, expected)),
+                    (
+                        Kind::LeftMouseUp | Kind::RightMouseUp | Kind::OtherMouseUp,
+                        PlatformInput::MouseUp(e),
+                    ) => assert_eq!((e.button, e.click_count), (button, expected)),
+                    (Kind::OtherMouseDragged, PlatformInput::MouseMove(e)) => {
+                        assert_eq!(e.pressed_button, Some(button))
+                    }
+                    _ => panic!("unexpected GPUI input for {kind:?}"),
+                }
+            }
+        });
     }
 }
 

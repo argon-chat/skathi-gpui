@@ -3968,6 +3968,12 @@ impl Window {
         self.vn_frames_submitted
     }
 
+    /// Signals when Metal has rendered the next drawable of this size and scheduled it with Core Animation.
+    #[cfg(target_os = "macos")]
+    pub fn vn_next_drawable_ready(&self, size: Size<DevicePixels>) -> Arc<AtomicBool> {
+        self.platform_window.vn_next_drawable_ready(size)
+    }
+
     /// vue-native: the keys of the underlays ([`Self::vn_paint_underlay`]) a
     /// backdrop sampled in the frame last drawn.
     pub fn vn_underlays_read(&self) -> Vec<u64> {
@@ -4831,7 +4837,7 @@ impl Window {
 
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
-    /// On mac, this is equivalent to `is_window_active`.
+    /// macOS also allows a nonactivating panel under the pointer to set its cursor.
     pub fn is_window_hovered(&self) -> bool {
         if cfg!(any(
             target_os = "windows",
@@ -10301,14 +10307,14 @@ impl Window {
     }
 
     fn reset_cursor_style(&self, cx: &mut App) {
-        // Set the cursor only if we're the active window.
         if self.is_window_hovered() {
             // A drag can start before the next paint records its cursor in the frame.
             let style = cx
                 .active_drag_cursor_style()
                 .or_else(|| self.rendered_frame.cursor_style(self))
                 .unwrap_or(CursorStyle::Arrow);
-            cx.platform.set_cursor_style(style);
+            self.platform_window
+                .set_cursor_style(style, cx.platform.as_ref());
         }
     }
 
