@@ -122,7 +122,7 @@ fn timings() -> bool {
     *TIMINGS.get_or_init(|| std::env::var_os("SK_DX12_TIMINGS").is_some_and(|value| value == "1"))
 }
 
-/// The file version of the `d3dcompiler_47.dll` this process loaded, read once.
+/// The file version of the `d3dcompiler_47.dll` that `D3DCompile` loads, read once.
 fn compiler_version() -> Option<u64> {
     static VERSION: OnceLock<Option<u64>> = OnceLock::new();
     *VERSION.get_or_init(|| {
@@ -136,42 +136,22 @@ fn compiler_version() -> Option<u64> {
 
 fn read_compiler_version() -> Option<u64> {
     use std::ffi::c_void;
-    use windows::{
-        Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW},
-        core::w,
-    };
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
     };
 
-    // SAFETY: the name is a static NUL-terminated string; the handle is not
-    // retained beyond the module's file name.
-    let module = unsafe { GetModuleHandleW(w!("d3dcompiler_47.dll")) }.ok()?;
-    let mut path = vec![0u16; 512];
-    loop {
-        // SAFETY: the buffer outlives the call, which writes at most its length.
-        let length = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
-        if length == 0 {
-            return None;
-        }
-        if length < path.len() {
-            path.truncate(length);
-            path.push(0);
-            break;
-        }
-        if path.len() >= 32 * 1024 {
-            return None;
-        }
-        path.resize(path.len() * 2, 0);
-    }
-    // SAFETY: `path` is NUL-terminated; the handle argument may be null.
-    let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut()) };
+    // A bare name goes through the `LoadLibrary` search order, so this finds the
+    // file `D3DCompile` will load whether or not it is loaded yet (it may be
+    // delay-loaded, and a cache hit means it never is).
+    let name: Vec<u16> = "d3dcompiler_47.dll".encode_utf16().chain([0]).collect();
+    // SAFETY: `name` is NUL-terminated; the handle argument may be null.
+    let size = unsafe { GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut()) };
     if size == 0 {
         return None;
     }
     let mut data = vec![0u8; size as usize];
     // SAFETY: `data` holds the `size` bytes the call may write.
-    if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+    if unsafe { GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
         return None;
     }
     let mut info: *mut c_void = std::ptr::null_mut();
