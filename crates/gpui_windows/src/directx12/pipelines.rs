@@ -853,12 +853,11 @@ fn create_primitive(
 /// vue-native: compiles an app effect's HLSL; thread-safe.
 fn compile_app_effect(effect: &gpui::AppEffect, made: &AtomicU64) -> Result<Arc<AppFragment>> {
     let (file, source) = effect.hlsl.get("HLSL")?;
-    let fragment =
-        shader_resources::compile_hlsl_source(source, file, "effect_fragment\0", "ps_5_1\0")
-            .with_context(|| format!("compiling {file} failed"))?;
+    let bytecode = crate::shader_cache::compile_hlsl(source, file, "effect_fragment\0", "ps_5_1\0")
+        .with_context(|| format!("compiling {file} failed"))?;
     Ok(Arc::new(AppFragment {
         id: made.fetch_add(1, Ordering::Relaxed) + 1,
-        bytecode: bytes(&fragment).into(),
+        bytecode: bytecode.into(),
         needs_backdrop: effect.needs_backdrop,
         history: effect.history,
     }))

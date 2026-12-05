@@ -2857,8 +2857,10 @@ impl PipelineShaders {
             return Ok(shader.clone());
         }
         let (file, source) = effect.hlsl.get("HLSL")?;
-        let shader = compile_fragment(device, source, file, "effect_fragment\0", "ps_5_0\0")
-            .with_context(|| format!("compiling {file} failed"))?;
+        let bytecode =
+            crate::shader_cache::compile_hlsl(source, file, "effect_fragment\0", "ps_5_0\0")
+                .with_context(|| format!("compiling {file} failed"))?;
+        let shader = create_fragment_shader(device, &bytecode)?;
         self.app_fragments
             .insert(effect.name.clone(), (effect.hlsl.clone(), shader.clone()));
         Ok(shader)
@@ -3922,7 +3924,8 @@ pub(crate) mod shader_resources {
         }
     }
 
-    fn compile_flags() -> u32 {
+    /// The flags every runtime compile passes to `D3DCompile`.
+    pub(crate) fn compile_flags() -> u32 {
         if cfg!(debug_assertions) {
             D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
         } else {
@@ -3954,6 +3957,11 @@ pub(crate) mod shader_resources {
     ///
     /// `#line` directives in the generated HLSL name the author's `.slang`, so
     /// an fxc diagnostic here points at their source, not at Slang's output.
+    ///
+    /// `shader_cache` keys its entries on these arguments and `compile_flags()`.
+    /// Anything else that changes fxc's output (defines, an include handler,
+    /// the secondary flags) must join its `EntryKey` or bump its
+    /// `FORMAT_VERSION`, or the cache serves bytecode compiled without it.
     pub(crate) fn compile_hlsl_source(
         source: &str,
         name: &str,
