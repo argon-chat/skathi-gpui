@@ -39,6 +39,8 @@ const MAGIC: [u8; 4] = *b"SKDX";
 const HEADER_LEN: usize = 4 + 4 + 8 + 32;
 /// After a write, the oldest entries go until the folder holds at most this.
 const MAX_FOLDER_BYTES: u64 = 32 * 1024 * 1024;
+/// What every DXBC container starts with.
+const DXBC_MAGIC: &[u8] = b"DXBC";
 const EXTENSION: &str = "dxbc";
 const TEMPORARY_EXTENSION: &str = "part";
 /// A staging file older than this is one whose writer died before the rename;
@@ -269,6 +271,11 @@ fn read_entry(path: &Path) -> Option<Vec<u8>> {
         return None;
     }
     if Sha256::digest(&content[HEADER_LEN..]).as_slice() != digest {
+        return None;
+    }
+    // Intact but not bytecode: only a foreign writer gets here, and a device that
+    // refused it would otherwise refuse the same entry at every launch.
+    if !content[HEADER_LEN..].starts_with(DXBC_MAGIC) {
         return None;
     }
     content.drain(..HEADER_LEN);
@@ -593,6 +600,37 @@ mod tests {
     }
 
     #[test]
+    fn an_intact_entry_that_is_not_dxbc_compiles_again() {
+        let folder = Folder::new();
+        let source = frost();
+        let key = key(&source, shader_resources::compile_flags());
+        let path = folder.0.join(format!("{}.{EXTENSION}", key.digest()));
+        write_entry(&folder.0, &path, b"not bytecode").unwrap();
+        let calls = Cell::new(0);
+        let (bytecode, outcome) = compile(&folder, &key, &calls);
+        assert_eq!((outcome, calls.get()), (Outcome::Miss, 1));
+        assert_eq!(read_entry(&path), Some(bytecode), "replaced");
+    }
+
+    #[test]
+    fn a_failed_write_still_returns_the_bytecode() {
+        let folder = Folder::new();
+        // A file where the folder should be: creating the folder fails.
+        let blocked = folder.0.join("blocked");
+        fs::write(&blocked, b"").unwrap();
+        let key = key("unused", 0);
+        let (bytecode, outcome) = compile_in(Some((&blocked, &key)), MAX_FOLDER_BYTES, || {
+            Ok(b"DXBC compiled".to_vec())
+        })
+        .unwrap();
+        assert_eq!(
+            (bytecode, outcome),
+            (b"DXBC compiled".to_vec(), Outcome::Miss)
+        );
+        assert_eq!(folder.entries(), vec![blocked]);
+    }
+
+    #[test]
     fn a_failed_compile_writes_nothing() {
         let folder = Folder::new();
         let key = key("not hlsl", 0);
@@ -735,10 +773,12 @@ mod tests {
             .set_modified(SystemTime::now() - Duration::from_secs(3600))
             .unwrap();
         let key = key("source", 0);
-        let (_, outcome) = compile_in(Some((&folder.0, &key)), 150, || Ok(vec![7u8; 64])).unwrap();
+        let bytecode = [DXBC_MAGIC, &[7u8; 60]].concat();
+        let (_, outcome) =
+            compile_in(Some((&folder.0, &key)), 150, || Ok(bytecode.clone())).unwrap();
         assert_eq!(outcome, Outcome::Miss);
         let entries = folder.entries();
         assert_eq!(entries.len(), 1);
-        assert_eq!(read_entry(&entries[0]), Some(vec![7u8; 64]));
+        assert_eq!(read_entry(&entries[0]), Some(bytecode));
     }
 }

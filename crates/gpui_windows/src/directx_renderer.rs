@@ -3957,6 +3957,11 @@ pub(crate) mod shader_resources {
     ///
     /// `#line` directives in the generated HLSL name the author's `.slang`, so
     /// an fxc diagnostic here points at their source, not at Slang's output.
+    ///
+    /// `shader_cache` keys its entries on these arguments and `compile_flags()`.
+    /// Anything else that changes fxc's output (defines, an include handler,
+    /// the secondary flags) must join its `EntryKey` or bump its
+    /// `FORMAT_VERSION`, or the cache serves bytecode compiled without it.
     pub(crate) fn compile_hlsl_source(
         source: &str,
         name: &str,
