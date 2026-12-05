@@ -27,6 +27,7 @@ mod platform;
 mod pointer_lock;
 mod present_feedback;
 mod profiling;
+mod shader_cache;
 mod skathi_raster;
 mod system_notifications;
 mod system_settings;

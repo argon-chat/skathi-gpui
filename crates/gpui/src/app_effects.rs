@@ -2,9 +2,12 @@
 //! (`sk-effects`) reads the parameter schemas from the same [`AppEffects::manifest`] and numbers the
 //! effects the same way: `effect_id::COUNT + index`, in manifest order.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::bail;
@@ -288,6 +291,20 @@ pub fn app_effects_prewarm_enabled() -> bool {
 /// Whether app effect `name` is built off the frame path.
 pub fn app_effect_prewarmed(name: &str) -> bool {
     PREWARM.lock().includes(name)
+}
+
+static SHADER_CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Sets the folder where a renderer keeps app effects in compiled form between launches, so an
+/// unchanged effect is not compiled again; call it before the first window. `None`, the default,
+/// keeps nothing. A renderer writes only its own files there and bounds their total size.
+pub fn set_shader_cache_dir(dir: Option<PathBuf>) {
+    *SHADER_CACHE_DIR.lock() = dir;
+}
+
+/// The folder [`set_shader_cache_dir`] set, if any.
+pub fn shader_cache_dir() -> Option<PathBuf> {
+    SHADER_CACHE_DIR.lock().clone()
 }
 
 /// The built-ins: ready without a warmup, or warmed with the renderer's backdrop.
