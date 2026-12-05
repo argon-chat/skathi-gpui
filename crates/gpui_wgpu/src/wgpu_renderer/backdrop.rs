@@ -1491,6 +1491,7 @@ fn upload_effect_texture(
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let swizzled;
     let texels = if format == wgpu::TextureFormat::Rgba8Unorm {
@@ -1690,6 +1691,7 @@ pub(super) fn create_target_texture(
         format,
         usage,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     TargetTexture { texture, view }
