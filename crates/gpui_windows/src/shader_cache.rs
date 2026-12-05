@@ -12,6 +12,9 @@
 //! of the payload) and then the DXBC. Anything wrong with an entry makes it a
 //! miss: the shader is compiled as without a cache and the entry rewritten.
 //! Nothing here fails a compile that would have succeeded without it.
+//!
+//! A staging file (`.<pid>-<n>.part`) whose writer died before the rename is
+//! removed by a later eviction once it is a day old.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -21,7 +24,7 @@ use std::{
         OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context as _, Result};
@@ -37,6 +40,10 @@ const HEADER_LEN: usize = 4 + 4 + 8 + 32;
 /// After a write, the oldest entries go until the folder holds at most this.
 const MAX_FOLDER_BYTES: u64 = 32 * 1024 * 1024;
 const EXTENSION: &str = "dxbc";
+const TEMPORARY_EXTENSION: &str = "part";
+/// A staging file older than this is one whose writer died before the rename;
+/// a live write takes milliseconds.
+const STALE_TEMPORARY: Duration = Duration::from_secs(24 * 60 * 60);
 /// `SK_SHADER_CACHE=0` keeps the cache off for a launch.
 const SWITCH_ENV: &str = "SK_SHADER_CACHE";
 
@@ -220,6 +227,19 @@ impl EntryKey<'_> {
     }
 }
 
+/// Whether `name` is an entry's: [`EntryKey::digest`] (64 lowercase hex
+/// digits) and the extension.
+fn is_entry_name(name: &str) -> bool {
+    name.strip_suffix(EXTENSION)
+        .and_then(|rest| rest.strip_suffix('.'))
+        .is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Hit,
@@ -307,7 +327,7 @@ impl Temporary {
     fn create(folder: &Path) -> Result<Self> {
         for _ in 0..32 {
             let path = folder.join(format!(
-                ".{}-{}.part",
+                ".{}-{}.{TEMPORARY_EXTENSION}",
                 std::process::id(),
                 NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
             ));
@@ -327,6 +347,21 @@ impl Temporary {
     }
 }
 
+/// Whether `name` is one [`Temporary::create`] makes: `.<pid>-<n>.part`, both
+/// numbers decimal.
+fn is_temporary_name(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(TEMPORARY_EXTENSION))
+        .and_then(|rest| rest.strip_suffix('.'))
+    else {
+        return false;
+    };
+    let decimal = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    stem.split_once('-')
+        .is_some_and(|(pid, index)| decimal(pid) && decimal(index))
+}
+
 impl Drop for Temporary {
     fn drop(&mut self) {
         drop(self.file.take());
@@ -338,25 +373,40 @@ impl Drop for Temporary {
 
 /// Removes the oldest entries, by modification time, until the folder's
 /// entries add up to at most `max_bytes`. Evicting an entry still in use costs
-/// one compile.
+/// one compile. Staging files older than [`STALE_TEMPORARY`] go too; they do
+/// not count towards `max_bytes`. Only names this module makes are counted or
+/// removed; nothing else in the folder is touched.
 fn evict(folder: &Path, max_bytes: u64) {
     let Ok(listing) = fs::read_dir(folder) else {
         return;
     };
+    let now = SystemTime::now();
     let mut entries = listing
         .filter_map(|item| {
             let item = item.ok()?;
-            let path = item.path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != EXTENSION)
-            {
+            let name = item.file_name();
+            let name = name.to_str()?;
+            let temporary = is_temporary_name(name);
+            if !temporary && !is_entry_name(name) {
                 return None;
             }
+            let path = item.path();
             let metadata = item.metadata().ok()?;
-            metadata
-                .is_file()
-                .then(|| (metadata.modified().ok(), metadata.len(), path))
+            if !metadata.is_file() {
+                return None;
+            }
+            if temporary {
+                // A modification time in the future counts as fresh.
+                let stale = metadata.modified().ok().is_some_and(|modified| {
+                    now.duration_since(modified)
+                        .is_ok_and(|age| age >= STALE_TEMPORARY)
+                });
+                if stale {
+                    let _ = fs::remove_file(&path);
+                }
+                return None;
+            }
+            Some((metadata.modified().ok(), metadata.len(), path))
         })
         .collect::<Vec<_>>();
     let mut total = entries.iter().map(|(_, length, _)| length).sum::<u64>();
@@ -376,10 +426,7 @@ fn evict(folder: &Path, max_bytes: u64) {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::Cell,
-        time::{Duration, SystemTime},
-    };
+    use std::cell::Cell;
 
     use super::*;
 
@@ -404,12 +451,24 @@ mod tests {
             entries.sort();
             entries
         }
+
+        fn names(&self) -> Vec<String> {
+            self.entries()
+                .iter()
+                .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
+                .collect()
+        }
     }
 
     impl Drop for Folder {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// A name an entry could have; `index` stands in for the digest.
+    fn entry_name(index: u64) -> String {
+        format!("{index:064x}.{EXTENSION}")
     }
 
     /// The built-in frost effect's generated HLSL, which reaches fxc the way an app's does.
@@ -568,9 +627,9 @@ mod tests {
     fn a_full_folder_loses_its_oldest_entries_first() {
         let folder = Folder::new();
         let epoch = SystemTime::now() - Duration::from_secs(3600);
-        // Five 100-byte entries, oldest first, and a file that is not an entry.
+        // Five 100-byte entries, oldest first, and files that are not entries.
         for index in 0..5u64 {
-            let path = folder.0.join(format!("{index}.dxbc"));
+            let path = folder.0.join(entry_name(index));
             fs::write(&path, [0u8; 100]).unwrap();
             File::options()
                 .write(true)
@@ -580,23 +639,114 @@ mod tests {
                 .unwrap();
         }
         fs::write(folder.0.join("other.bin"), [0u8; 1000]).unwrap();
+        // Another program's DXBC: neither counted nor removed.
+        let foreign = folder.0.join("other.dxbc");
+        fs::write(&foreign, [0u8; 1000]).unwrap();
+        File::options()
+            .write(true)
+            .open(&foreign)
+            .unwrap()
+            .set_modified(epoch - Duration::from_secs(60))
+            .unwrap();
 
         evict(&folder.0, 500);
-        assert_eq!(folder.entries().len(), 6, "at the cap, nothing goes");
+        assert_eq!(folder.entries().len(), 7, "at the cap, nothing goes");
 
         evict(&folder.0, 250);
-        let names = folder
-            .entries()
-            .iter()
-            .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["3.dxbc", "4.dxbc", "other.bin"]);
+        assert_eq!(
+            folder.names(),
+            [
+                entry_name(3),
+                entry_name(4),
+                "other.bin".into(),
+                "other.dxbc".into()
+            ]
+        );
+    }
+
+    #[test]
+    fn entry_names_are_the_digest_and_the_extension() {
+        let source = "source";
+        assert!(is_entry_name(&format!("{}.dxbc", key(source, 0).digest())));
+        assert!(is_entry_name(&entry_name(0)));
+        for name in [
+            "other.dxbc",
+            ".dxbc",
+            &format!("{}.dxbc", "A".repeat(64)),
+            &format!("{}.dxbc", "a".repeat(63)),
+            &format!("{}.dxbc", "a".repeat(65)),
+            &format!("{}.dxbc.part", "a".repeat(64)),
+            &format!("{}dxbc", "a".repeat(64)),
+        ] {
+            assert!(!is_entry_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_day_old_staging_file_goes_and_a_fresh_one_stays() {
+        let folder = Folder::new();
+        let write_aged = |name: &str, age: Duration| {
+            let path = folder.0.join(name);
+            fs::write(&path, [0u8; 100]).unwrap();
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(SystemTime::now() - age)
+                .unwrap();
+        };
+        let hour = Duration::from_secs(3600);
+        // Left by a writer that died before the rename.
+        write_aged(".1234-0.part", STALE_TEMPORARY + hour);
+        // Another process mid-write, and one not yet a day old.
+        write_aged(".1234-1.part", Duration::from_secs(1));
+        write_aged(".5678-0.part", STALE_TEMPORARY - hour);
+        // As old, but not names this module makes.
+        for name in [
+            "old.part",
+            ".1234.part",
+            ".1234-x.part",
+            ".-0.part",
+            "1234-0.part",
+            ".1234-0.part.bak",
+        ] {
+            write_aged(name, STALE_TEMPORARY * 2);
+        }
+
+        // Far under the cap: the sweep does not wait for a full folder.
+        evict(&folder.0, MAX_FOLDER_BYTES);
+        assert_eq!(
+            folder.names(),
+            [
+                ".-0.part",
+                ".1234-0.part.bak",
+                ".1234-1.part",
+                ".1234-x.part",
+                ".1234.part",
+                ".5678-0.part",
+                "1234-0.part",
+                "old.part",
+            ]
+        );
+    }
+
+    #[test]
+    fn staging_files_do_not_count_towards_the_cap() {
+        let folder = Folder::new();
+        fs::write(folder.0.join(entry_name(0)), [0u8; 100]).unwrap();
+        fs::write(folder.0.join(".1234-0.part"), [0u8; 1000]).unwrap();
+        evict(&folder.0, 100);
+        assert_eq!(
+            folder.entries().len(),
+            2,
+            "an entry at the cap and a fresh staging file stay"
+        );
     }
 
     #[test]
     fn a_write_over_the_cap_keeps_the_new_entry() {
         let folder = Folder::new();
-        let old = folder.0.join("old.dxbc");
+        let old = folder.0.join(entry_name(0));
         fs::write(&old, [0u8; 100]).unwrap();
         File::options()
             .write(true)
