@@ -431,6 +431,7 @@ impl DirectXRenderer {
         match (self.hdr_wanted, resources.hdr.as_mut()) {
             (Some(wanted), Some(hdr)) => {
                 hdr.sdr_white = wanted.sdr_white;
+                hdr.content_headroom = wanted.content_headroom;
                 return Ok(());
             }
             (None, None) => return Ok(()),
@@ -1361,7 +1362,7 @@ impl DirectXRenderer {
         resources.render_target_view.take();
         let output = resources.hdr.take().map(|hdr| HdrOutput {
             sdr_white: hdr.sdr_white,
-            content_headroom: 1.0,
+            content_headroom: hdr.content_headroom,
         });
 
         // Resizing the swap chain requires a call to the underlying DXGI adapter, which can return the device removed error.
@@ -4784,7 +4785,27 @@ pub(crate) mod effect_layer_tests {
             })));
             renderer.vn_set_live_headroom(Some(2.0));
             renderer.render(&scene, opaque)?;
-            hdr_tests::check_live_bound(&renderer.read_hdr_output()?, 2.0)
+            hdr_tests::check_live_bound(&renderer.read_hdr_output()?, 2.0)?;
+            // Without a live headroom the bound is the one asked for, through a resize too.
+            renderer.vn_set_live_headroom(None);
+            assert!(renderer.set_hdr_output(Some(HdrOutput {
+                sdr_white: SDR_WHITE,
+                content_headroom: 2.0,
+            })));
+            renderer.render(&scene, opaque)?;
+            hdr_tests::check_live_bound(&renderer.read_hdr_output()?, 2.0)?;
+            let px = |w: u32, h: u32| size(DevicePixels(w as i32), DevicePixels(h as i32));
+            renderer.resize(px(WIDTH + 8, HEIGHT))?;
+            renderer.resize(px(WIDTH, HEIGHT))?;
+            renderer.render(&scene, opaque)?;
+            hdr_tests::check_live_bound(&renderer.read_hdr_output()?, 2.0)?;
+            // A new headroom asked for while HDR stays on moves the bound.
+            assert!(renderer.set_hdr_output(Some(HdrOutput {
+                sdr_white: SDR_WHITE,
+                content_headroom: 1.5,
+            })));
+            renderer.render(&scene, opaque)?;
+            hdr_tests::check_live_bound(&renderer.read_hdr_output()?, 1.5)
         }
 
         #[::core::prelude::v1::test]
