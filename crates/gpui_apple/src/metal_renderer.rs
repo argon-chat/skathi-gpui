@@ -2888,6 +2888,119 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Colours above SDR white reach a half-float target as painted, and a gradient from white to
+    /// one of them rises without a step, in sRGB and in Oklab. Clipped at white, they draw on an
+    /// 8-bit target as the same colours clipped before the scene.
+    #[test]
+    fn colours_above_white_reach_a_half_float_target_and_ramp_smoothly() -> Result<()> {
+        use gpui::hdr_test_scene as hdr_tests;
+        use gpui::{
+            ColorSpace, Hsla, Quad, Rgba, linear_color_stop, linear_gradient, vn_srgb_encode,
+        };
+        const W: usize = 64;
+        let rgb = |r: f32, g: f32, b: f32| -> Hsla {
+            Rgba {
+                r: vn_srgb_encode(r),
+                g: vn_srgb_encode(g),
+                b: vn_srgb_encode(b),
+                a: 1.0,
+            }
+            .into()
+        };
+        let quad = |row: usize, x: usize, w: usize, background: gpui::Background| {
+            let b = Bounds::new(
+                point(ScaledPixels(x as f32), ScaledPixels(8.0 * row as f32)),
+                size(ScaledPixels(w as f32), ScaledPixels(8.0)),
+            );
+            Quad {
+                bounds: b,
+                background,
+                content_mask: ContentMask::rect(b),
+                ..Default::default()
+            }
+        };
+        let solids = [rgb(3.0, 3.0, 3.0), rgb(3.0, 1.5, 0.5), rgb(0.5, 0.25, 0.75)];
+        let mut scene = Scene::default();
+        for (i, c) in solids.iter().enumerate() {
+            scene.insert_primitive(quad(0, 8 * i, 8, (*c).into()));
+        }
+        for (row, space) in [(1, ColorSpace::Srgb), (2, ColorSpace::Oklab)] {
+            let ramp = linear_gradient(
+                90.,
+                linear_color_stop(rgb(1.0, 1.0, 1.0), 0.),
+                linear_color_stop(rgb(4.0, 4.0, 4.0), 1.),
+            )
+            .color_space(space);
+            scene.insert_primitive(quad(row, 0, W, ramp));
+        }
+        let px = size(DevicePixels(W as i32), DevicePixels(24));
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        assert!(renderer.set_hdr_output(Some(HdrOutput {
+            sdr_white: 1.0,
+            content_headroom: 4.0
+        })));
+        let texture =
+            objc2::rc::autoreleasepool(|_| renderer.render_offscreen_texture(&scene, px))?;
+        let pixels = hdr_tests::halves_to_pixels(&read_texture_halves(&texture));
+        let light = |x: usize, y: usize| pixels[y * W + x].map(hdr_tests::decode_signed);
+        let near = |got: f32, want: f32| (got - want).abs() < 0.02 * want.max(0.05);
+        for (i, want) in [[3.0, 3.0, 3.0], [3.0, 1.5, 0.5], [0.5, 0.25, 0.75]]
+            .into_iter()
+            .enumerate()
+        {
+            let got = light(8 * i + 4, 4);
+            assert!(
+                (0..3).all(|k| near(got[k], want[k])),
+                "{got:?} for {want:?}"
+            );
+        }
+        for row in [1, 2] {
+            let ramp: Vec<f32> = (0..W).map(|x| light(x, 8 * row + 4)[0]).collect();
+            // Dithered: each pixel moves by a little either way, eight in a row rise.
+            let largest = ramp
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0, f32::max);
+            let means: Vec<f32> = ramp.chunks(8).map(|c| c.iter().sum::<f32>() / 8.).collect();
+            assert!(
+                largest < 0.25 && means.windows(2).all(|w| w[1] > w[0]),
+                "row {row} rises without a step: {ramp:?}"
+            );
+            assert!(
+                (ramp[0] - 1.0).abs() < 0.05 && ramp[W - 1] > 3.8,
+                "row {row}: {ramp:?}"
+            );
+        }
+        assert!(renderer.set_hdr_output(None));
+        let clipped: Vec<Hsla> = [(2.0, 1.2, 0.5), (1.5, 0.5, 0.5), (3.0, 3.0, 3.0)]
+            .into_iter()
+            .map(|(r, g, b)| Hsla::from(Rgba { r, g, b, a: 0.6 }))
+            .collect();
+        let mut painted = |colours: &[Hsla]| -> Result<image::RgbaImage> {
+            let mut scene = Scene::default();
+            for (i, c) in colours.iter().enumerate() {
+                scene.insert_primitive(quad(0, 8 * i, 8, (*c).into()));
+            }
+            renderer.render_scene_to_image(&scene, size(DevicePixels(24), DevicePixels(8)))
+        };
+        let at_white: Vec<Hsla> = clipped.iter().map(|c| c.vn_clip_light(1.0)).collect();
+        let before: Vec<Hsla> = [(1.0, 1.0, 0.5), (1.0, 0.5, 0.5), (1.0, 1.0, 1.0)]
+            .into_iter()
+            .map(|(r, g, b)| Hsla::from(Rgba { r, g, b, a: 0.6 }))
+            .collect();
+        let (now, then) = (painted(&at_white)?, painted(&before)?);
+        // Bit for bit, the hued colour whose HSL lightness lands on 1 ([1.5, 0.5, 0.5]) too.
+        for x in [4, 12, 20] {
+            assert_eq!(
+                now.get_pixel(x, 4),
+                then.get_pixel(x, 4),
+                "8-bit: clipped at white"
+            );
+        }
+        Ok(())
+    }
+
     /// gpui_wgpu's `a_blurred_text_shadow_composites_its_coverage_unaltered`.
     #[test]
     fn a_blurred_text_shadow_composites_its_coverage_unaltered() -> Result<()> {
