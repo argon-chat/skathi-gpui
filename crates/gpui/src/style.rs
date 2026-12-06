@@ -858,6 +858,10 @@ pub struct Style {
     /// SVG color filtering of the whole painted subtree.
     pub vn_color_matrix: Option<crate::VnColorMatrix>,
 
+    /// vue-native fork: the brightest the element and its subtree may paint a colour, in units of
+    /// SDR white ([`Window::vn_with_light_limit`]); `None` keeps the limit around it.
+    pub vn_light_limit: Option<f32>,
+
     /// vue-native fork: paint this element into the snapshot of this id
     /// instead of the page ([`Window::vn_with_capture`]).
     pub vn_capture: Option<u64>,
@@ -2166,10 +2170,12 @@ impl Style {
                 })
             })
         };
-        if !transformation.is_unit() {
-            return window.with_element_transform(transformation, paint);
-        }
-        paint(window)
+        window.vn_with_light_limit(self.vn_light_limit, |window| {
+            if !transformation.is_unit() {
+                return window.with_element_transform(transformation, paint);
+            }
+            paint(window)
+        })
     }
 
     /// The colour a [`VnMask::tint_leaf`] mask paints in, when nothing but a
@@ -2723,6 +2729,7 @@ impl Default for Style {
             vn_mask_ring: false,
             vn_clip_path: VnClipPath::None,
             vn_color_matrix: None,
+            vn_light_limit: None,
             vn_capture: None,
             vn_isolate: false,
             vn_contain_size: 0,
@@ -4627,5 +4634,176 @@ mod vn_border_color_tests {
             contains(&clips[3], [2., 5.]),
             "top/left join uses their2:4width ratio"
         );
+    }
+}
+
+/// vue-native fork: `Style::vn_light_limit` and `Window::vn_set_light_base`.
+#[cfg(test)]
+mod vn_light_limit_tests {
+    use crate::{
+        Context, Hsla, Rgba, TestAppContext, Window, deferred, div, prelude::*, px, size,
+        vn_srgb_encode,
+    };
+
+    /// A colour `light` times SDR white, as the scene holds it.
+    fn light(light: f32) -> Hsla {
+        let v = vn_srgb_encode(light);
+        Rgba {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.,
+        }
+        .into()
+    }
+
+    struct Page {
+        base: Option<f32>,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            window.vn_set_light_base(self.base);
+            let limited = |limit: Option<f32>, child: Option<crate::AnyElement>| {
+                let mut d = div().size(px(20.)).bg(light(8.)).children(child);
+                d.style().vn_light_limit = limit;
+                d
+            };
+            div()
+                .size(px(200.))
+                .bg(light(8.))
+                .child(
+                    limited(
+                        Some(1.),
+                        Some(
+                            div()
+                                .size(px(10.))
+                                .bg(light(3.))
+                                .child(deferred(div().size(px(4.)).bg(light(6.))))
+                                .into_any_element(),
+                        ),
+                    )
+                    .border_1()
+                    .border_color(light(3.)),
+                )
+                .child(limited(
+                    Some(2.),
+                    Some(limited(Some(16.), None).into_any_element()),
+                ))
+                .child(div().size(px(5.)).bg(Hsla::red()))
+        }
+    }
+
+    /// Each quad in paint order: its background's red channel as light in units of SDR white,
+    /// its background and its border colour.
+    fn quads(base: Option<f32>, cx: &mut TestAppContext) -> Vec<(f32, Hsla, Hsla)> {
+        let window = cx.open_window(size(px(300.), px(300.)), move |_, _| Page { base });
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                let mut quads = window.painted_quads();
+                quads.sort_by_key(|q| q.order);
+                quads
+                    .iter()
+                    .map(|q| {
+                        let r = Rgba::from(q.background.solid).r;
+                        let light = if r <= 0.04045 {
+                            r / 12.92
+                        } else {
+                            ((r + 0.055) / 1.055).powf(2.4)
+                        };
+                        (light, q.background.solid, q.border_color)
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    fn colours_are_clipped_at_the_limit_of_the_element_that_paints_them(cx: &mut TestAppContext) {
+        let quads = quads(Some(4.), cx);
+        let lights: Vec<f32> = quads.iter().map(|q| q.0).collect();
+        let near = |got: f32, want: f32| (got - want).abs() < 2e-3 * want;
+        // The page at the base; the limit-1 box, its four border edges and its child at white;
+        // the limit-2 box; its limit-16 child, whose own limit replaces the one around it; the
+        // red box; last, the grandchild deferred from inside the limit-1 box, still at white.
+        let want = [4., 1., 1., 1., 1., 1., 1., 2., 8., 1., 1.];
+        assert_eq!(lights.len(), want.len(), "{lights:?}");
+        assert!(
+            lights.iter().zip(want).all(|(&l, w)| near(l, w)),
+            "{lights:?}"
+        );
+        assert_eq!(quads[9].1, Hsla::red(), "an SDR colour is not touched");
+        let border = quads
+            .iter()
+            .map(|q| Rgba::from(q.2))
+            .find(|b| b.a > 0.)
+            .unwrap();
+        assert!((border.r - 1.).abs() < 1e-5, "{border:?}");
+    }
+
+    struct CachedOuter {
+        inner: crate::Entity<CachedInner>,
+    }
+
+    impl Render for CachedOuter {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            window.vn_set_light_base(Some(16.));
+            let mut held = div().size(px(100.)).child(
+                self.inner
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size(px(20.))),
+            );
+            held.style().vn_light_limit = Some(2.);
+            held
+        }
+    }
+
+    struct CachedInner {
+        renders: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Render for CachedInner {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders.set(self.renders.get() + 1);
+            let mut own = div().size(px(20.)).bg(light(8.));
+            own.style().vn_light_limit = Some(8.);
+            own
+        }
+    }
+
+    /// A cached view with a limit above its parent's paints at its own limit on the frame that
+    /// renders it and on the frame that replays it.
+    #[gpui::test]
+    fn a_cached_view_replays_at_its_own_limit(cx: &mut TestAppContext) {
+        let renders = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = renders.clone();
+        let window = cx.open_window(size(px(300.), px(300.)), move |_, cx| CachedOuter {
+            inner: cx.new(|_| CachedInner { renders: counted }),
+        });
+        cx.run_until_parked();
+        let brightest = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, _| {
+                    window
+                        .painted_quads()
+                        .iter()
+                        .map(|q| Rgba::from(q.background.solid).r)
+                        .fold(0., f32::max)
+                })
+                .unwrap()
+        };
+        let want = vn_srgb_encode(8.);
+        assert!((brightest(cx) - want).abs() < 1e-4, "{}", brightest(cx));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(renders.get(), 1, "the inner view is replayed, not rendered");
+        assert!((brightest(cx) - want).abs() < 1e-4, "{}", brightest(cx));
+    }
+
+    #[gpui::test]
+    fn without_a_limit_colours_reach_the_scene_as_painted(cx: &mut TestAppContext) {
+        let quads = quads(None, cx);
+        assert!((quads[0].0 - 8.).abs() < 2e-2, "{quads:?}");
     }
 }

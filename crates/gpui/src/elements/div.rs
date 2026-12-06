@@ -2619,7 +2619,9 @@ impl Interactivity {
                         // here carries it (`Window::defer_draw_with_stack_key`).
                         // Nothing reads it in prepaint otherwise.
                         window.with_element_opacity(style.opacity, |window| {
-                            window.with_text_style(
+                            // vue-native fork: the light limit too, for the same reason.
+                            let outer_light = window.vn_enter_light_limit(style.vn_light_limit);
+                            let result = window.with_text_style(
                                 style.text_style_for_bounds(bounds, window),
                                 |window| {
                                     // vue-native fork: `clip-path` cuts the hit test
@@ -2672,7 +2674,9 @@ impl Interactivity {
                                         })
                                     })
                                 },
-                            )
+                            );
+                            window.vn_put_light_limit(outer_light);
+                            result
                         })
                     })
                 })
