@@ -650,7 +650,12 @@ impl Hsla {
     pub fn grayscale(&self) -> Self {
         Hsla {
             h: self.h,
-            s: 0.,
+            // vue-native fork: a lightness above SDR white keeps its marker (`vn_above_white`).
+            s: if self.l > 1.0 && self.s.is_sign_negative() {
+                -0.
+            } else {
+                0.
+            },
             l: self.l,
             a: self.a,
         }
@@ -1585,5 +1590,16 @@ mod tests {
         let mut background: Background = Hsla::from(rgb(3.0, 3.0, 3.0)).into();
         background.vn_clip_light(2.0);
         assert!(near(Rgba::from(background.solid), [2.0; 3], 1e-5));
+        // Grey keeps the light: a grey at twice white stays one, a hued colour above white
+        // greys at its lightness, and SDR and hand-built colours grey as they always did.
+        let grey = Hsla::from(rgb(2.0, 2.0, 2.0)).grayscale();
+        assert!(near(Rgba::from(grey), [2.0; 3], 1e-6), "{grey:?}");
+        let hued = Hsla::from(rgb(3.0, 2.9, 2.8));
+        let hued_grey = Rgba::from(hued.grayscale());
+        assert!(near(hued_grey, [hued.l; 3], 1e-6), "{hued_grey:?}");
+        let sdr = hsla(0.3, 0.6, 0.4, 1.0).grayscale();
+        assert_eq!(sdr.s.to_bits(), 0f32.to_bits());
+        let hand = Rgba::from(hsla(0.5, 1.0, 1.2, 1.0).grayscale());
+        assert_eq!((hand.r, hand.g, hand.b), (1.0, 1.0, 1.0));
     }
 }
