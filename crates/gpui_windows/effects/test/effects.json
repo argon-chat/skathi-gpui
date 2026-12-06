@@ -3,7 +3,7 @@
   "slang": "2026.12",
   "compiler": "redslangc 0.1.2",
   "kind": "user",
-  "preludeSha256": "34d346610a0eeeb7228f3d839e72fe4b34a9976fb9bfa1480b6270aab4fe3649",
+  "preludeSha256": "262e0d9f0fa68f5c902a04e8d8ace97116a2642541a0c3a452725b69d6dc6caa",
   "effects": [
     {
       "id": 0,
@@ -20,9 +20,9 @@
       "source": "shaders/pass_linear.slang",
       "sourceSha256": "489e5c10e22d2ce44d9b7259fef753fa2a9c57eaa48f7cec5f43c4c1ac685818",
       "generatedSha256": {
-        "hlsl": "59f95d47154add6c47af04a9b8342c6ca6851a678be7b0ef5b753786a0a22a60",
+        "hlsl": "9e40d26aef8b1aaf4ff6e3ec0d55a678a97538084ef782130f3bd0e1e9e43fde",
         "wgsl": "99e1c672130df8e726eb3dca459714233f451034565d0b7abb4b9ed6f8ff8f9e",
-        "metal": "2e1e9dcf931ab5f395f771e358e5fdeb0e4fe9eba32899743cfcf0673083fc57"
+        "metal": "7b61de97439f4e6a39a38f5f4ce7268c8e08856de6bac5e5c3ad26b5d76fa9ae"
       },
       "signature": "pass-linear(<length:radius>)",
       "backdropRadiusParam": 0,
