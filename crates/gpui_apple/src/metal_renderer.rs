@@ -26,9 +26,9 @@ use objc2_foundation::{NSRange, NSString};
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable,
-    MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLColorWriteMask,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
     MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
@@ -183,6 +183,12 @@ pub struct MetalRenderer {
     /// vue-native: in EDR, the colour space the layer had before, restored when it leaves.
     sdr_color_space: Option<Option<Retained<CGColorSpace>>>,
     use_display_p3: bool,
+    /// vue-native: in EDR, the `content_headroom` the window asked for.
+    edr_headroom: Option<f32>,
+    /// vue-native: `Window::vn_set_live_headroom`, the bound of an EDR frame.
+    live_headroom: Option<f32>,
+    /// vue-native: holds an EDR frame at its light limit ([`Self::bound_edr_light`]).
+    light_limit_pipeline: Option<Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
 }
 
 impl MetalRenderer {
@@ -439,6 +445,9 @@ impl MetalRenderer {
             spare_pipelines: None,
             sdr_color_space: None,
             use_display_p3: false,
+            edr_headroom: None,
+            live_headroom: None,
+            light_limit_pipeline: None,
         };
         renderer.warm_backdrop();
         Ok(renderer)
@@ -461,6 +470,7 @@ impl MetalRenderer {
             log::error!("HDR output is unavailable: {error:#}");
             return false;
         }
+        self.edr_headroom = output.map(|output| output.content_headroom);
         let Some(layer) = &self.layer else {
             return true;
         };
@@ -482,6 +492,60 @@ impl MetalRenderer {
             edr::EdrApi::of(layer),
         );
         true
+    }
+
+    /// vue-native: while the layer is in EDR, no channel of a frame is brighter than `headroom`,
+    /// in units of SDR white: the display's current headroom. `None` bounds it by the headroom
+    /// the window asked for.
+    pub fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
+    }
+
+    /// vue-native: in EDR, holds every channel of `texture` at the live headroom, or the headroom
+    /// the window asked for before one is known, as the other backends' HDR output pass does: one
+    /// draw whose blending keeps the smaller of the pixel and the limit. It bounds the value as
+    /// stored, premultiplied by alpha on a transparent window.
+    fn bound_edr_light(
+        &mut self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        texture: &ProtocolObject<dyn MTLTexture>,
+    ) -> Result<()> {
+        let Some(asked) = self.edr_headroom else {
+            return Ok(());
+        };
+        if texture.pixelFormat() != MTLPixelFormat::RGBA16Float {
+            return Ok(());
+        }
+        let headroom = self.live_headroom.unwrap_or(asked);
+        let limit = gpui::vn_srgb_encode(if headroom.is_finite() {
+            headroom.max(1.0)
+        } else {
+            1.0
+        });
+        if self.light_limit_pipeline.is_none() {
+            self.light_limit_pipeline = Some(build_light_limit_pipeline_state(
+                &self.device,
+                &self.library,
+            )?);
+        }
+        let pipeline = self
+            .light_limit_pipeline
+            .as_ref()
+            .context("light limit pipeline missing")?;
+        let encoder = backdrop::render_pass(command_buffer, texture, MTLLoadAction::Load)?;
+        encoder.setRenderPipelineState(pipeline);
+        // SAFETY: the limit is one float, the fragment function's only buffer, and the strip is
+        // the four vertices the vertex stage derives.
+        unsafe {
+            encoder.setFragmentBytes_length_atIndex(
+                ptr::NonNull::from(&limit).cast(),
+                mem::size_of_val(&limit),
+                0,
+            );
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
+        }
+        encoder.endEncoding();
+        Ok(())
     }
 
     /// vue-native: builds or swaps in the pipelines for `format`. Scratch
@@ -1061,6 +1125,7 @@ impl MetalRenderer {
         self.finish_vn_layers(scene);
         self.finish_vn_effects();
         self.finish_frame_target(&command_buffer, &frame)?;
+        self.bound_edr_light(&command_buffer, texture)?;
 
         Ok(command_buffer)
     }
@@ -1932,6 +1997,34 @@ impl FramePipelines {
     }
 }
 
+/// vue-native: a full-screen draw of the limit whose blending keeps, per channel, the smaller of
+/// it and what the target holds; alpha is left alone.
+fn build_light_limit_pipeline_state(
+    device: &ProtocolObject<dyn MTLDevice>,
+    library: &ProtocolObject<dyn MTLLibrary>,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let function = |name: &str| {
+        library
+            .newFunctionWithName(&NSString::from_str(name))
+            .with_context(|| format!("locating function {name}"))
+    };
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str("vn_light_limit")));
+    descriptor.setVertexFunction(Some(function("backdrop_pass_vertex")?.as_ref()));
+    descriptor.setFragmentFunction(Some(function("vn_light_limit_fragment")?.as_ref()));
+    // SAFETY: Index zero is within the pipeline's color attachment array.
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(MTLPixelFormat::RGBA16Float);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Min);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Min);
+    color_attachment
+        .setWriteMask(MTLColorWriteMask::Red | MTLColorWriteMask::Green | MTLColorWriteMask::Blue);
+    device
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
+        .context("creating vn_light_limit render pipeline")
+}
+
 fn build_pipeline_state(
     device: &ProtocolObject<dyn MTLDevice>,
     library: &ProtocolObject<dyn MTLLibrary>,
@@ -2421,6 +2514,40 @@ mod tests {
     /// The layer's values are extended sRGB with 1.0 at SDR white; the check
     /// takes scRGB at `SDR_WHITE`, so they are linearised and scaled to it.
     #[test]
+    fn hdr_output_is_bounded_by_the_live_headroom() -> Result<()> {
+        use gpui::hdr_test_scene::{self as hdr_tests, HEIGHT, SDR_WHITE, WIDTH};
+        let mut renderer = MetalRenderer::new_headless(Default::default())?;
+        let atlas = renderer.sprite_atlas().clone();
+        let scene = hdr_tests::scene(&*atlas)?;
+        let size = size(DevicePixels(WIDTH as i32), DevicePixels(HEIGHT as i32));
+        assert!(renderer.set_hdr_output(Some(HdrOutput {
+            sdr_white: 1.0,
+            content_headroom: 4.0,
+        })));
+        let shown = |renderer: &mut MetalRenderer| -> Result<Vec<[f32; 4]>> {
+            let texture =
+                objc2::rc::autoreleasepool(|_| renderer.render_offscreen_texture(&scene, size))?;
+            Ok(hdr_tests::halves_to_pixels(&read_texture_halves(&texture))
+                .into_iter()
+                .map(|mut pixel| {
+                    for component in &mut pixel[..3] {
+                        *component = hdr_tests::decode_signed(*component) * SDR_WHITE;
+                    }
+                    pixel
+                })
+                .collect())
+        };
+        renderer.vn_set_live_headroom(Some(2.0));
+        hdr_tests::check_live_bound(&shown(&mut renderer)?, 2.0)?;
+        // Without a live headroom, the one the window asked for: the 2.5 tile passes.
+        renderer.vn_set_live_headroom(None);
+        let free = shown(&mut renderer)?;
+        let tile = free[(4 * WIDTH + 44) as usize][0];
+        assert!((tile - 2.5 * SDR_WHITE).abs() < 0.02 * SDR_WHITE, "{tile}");
+        Ok(())
+    }
+
+    #[test]
     fn hdr_output_keeps_sdr_values_and_passes_hdr_tiles_to_their_headroom() -> Result<()> {
         use gpui::hdr_test_scene::{self as hdr_tests, HEIGHT, SDR_WHITE, WIDTH};
         let mut renderer = MetalRenderer::new_headless(Default::default())?;
@@ -2761,7 +2888,6 @@ mod tests {
         );
         Ok(())
     }
-
     /// gpui_wgpu's `a_blurred_text_shadow_composites_its_coverage_unaltered`.
     #[test]
     fn a_blurred_text_shadow_composites_its_coverage_unaltered() -> Result<()> {

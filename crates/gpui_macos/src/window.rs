@@ -3419,6 +3419,10 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.set_hdr_output(output)
     }
 
+    fn vn_set_live_headroom(&self, headroom: Option<f32>) {
+        self.0.lock().renderer.vn_set_live_headroom(headroom);
+    }
+
     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
         let mut lock = self.0.lock();
 
