@@ -1337,6 +1337,9 @@ pub(crate) struct DeferredDraw {
     /// frame: CSS applies an ancestor's `opacity` to everything inside it,
     /// out-of-flow descendants included.
     element_opacity: f32,
+    /// vue-native fork: the light limit in force where the element was
+    /// deferred FROM ([`Window::vn_with_light_limit`]).
+    vn_light_limit: Option<f32>,
     /// vue-native fork: the `clip-path` shapes in force where the element
     /// was deferred FROM, taken with the content mask (none when the draw
     /// escapes its ancestors' clips). Its prepaint re-enters them, and its
@@ -1793,6 +1796,15 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    /// vue-native fork: the brightest a colour painted now may be, in units of SDR white
+    /// ([`Window::vn_with_light_limit`]); `None` for no bound.
+    vn_light_limit: Option<f32>,
+    /// vue-native fork: [`Window::vn_light_limit`] outside every element's
+    /// ([`Window::vn_set_light_base`]).
+    vn_light_base: Option<f32>,
+    /// vue-native fork: whether an element's own limit is in force, which a new base must not
+    /// replace even when the two are the same number.
+    vn_light_scoped: bool,
     /// vue-native fork: the opacity the enclosing content-effect groups take
     /// off their content ([`Window::vn_with_effect_content`] paints it at 1 and
     /// composites the group at that opacity), multiplied. 1 outside any.
@@ -3222,6 +3234,9 @@ impl Window {
             vn_clip_stack: None,
             vn_capture_records: FxHashMap::default(),
             element_opacity: 1.0,
+            vn_light_limit: None,
+            vn_light_base: None,
+            vn_light_scoped: false,
             vn_group_opacity: 1.0,
             element_image_tint: Hsla::transparent_black(),
             element_image_headroom: (1.0, false),
@@ -4835,6 +4850,13 @@ impl Window {
         self.platform_window.set_hdr_output(output)
     }
 
+    /// vue-native fork: while the window draws HDR, the display's current headroom in units of SDR
+    /// white; the renderer shows no channel brighter, whatever the scene holds. `None` bounds it
+    /// by the headroom the window asked for (`HdrOutput::content_headroom`).
+    pub fn vn_set_live_headroom(&self, headroom: Option<f32>) {
+        self.platform_window.vn_set_live_headroom(headroom)
+    }
+
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
     /// macOS also allows a nonactivating panel under the pointer to set its cursor.
@@ -5350,6 +5372,8 @@ impl Window {
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
+        self.vn_put_light_limit(self.vn_light_base);
+        self.vn_light_scoped = false;
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -5869,6 +5893,7 @@ impl Window {
                     absolute_offset,
                     element_transform,
                     element_opacity,
+                    light_limit,
                     content_mask,
                     vn_clip,
                     vn_scope,
@@ -5887,6 +5912,7 @@ impl Window {
                         deferred_draw.absolute_offset,
                         deferred_draw.element_transform,
                         deferred_draw.element_opacity,
+                        deferred_draw.vn_light_limit,
                         deferred_draw.content_mask,
                         deferred_draw.vn_clip.clone(),
                         deferred_draw.vn_scope.clone(),
@@ -5905,6 +5931,8 @@ impl Window {
                     if let Some(parent) = a11y_parent {
                         self.a11y.nodes.begin_adopted(parent);
                     }
+                    let outer_light = self.vn_light_limit;
+                    self.vn_put_light_limit(light_limit);
                     let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                         self.with_rendered_view(current_view, |window| {
                             window.with_rem_size(Some(rem_size), |window| {
@@ -5937,6 +5965,7 @@ impl Window {
                             });
                         });
                     });
+                    self.vn_put_light_limit(outer_light);
                     if a11y_parent.is_some() {
                         self.a11y.nodes.end_adopted();
                     }
@@ -6023,6 +6052,7 @@ impl Window {
             ),
             None => (deferred_draw.element_opacity, None),
         };
+        let light_limit = deferred_draw.vn_light_limit;
         let vn_clip = deferred_draw.vn_clip.clone();
         let view = deferred_draw.current_view;
         let rem_size = deferred_draw.rem_size;
@@ -6031,6 +6061,8 @@ impl Window {
 
         let paint_start = self.paint_index();
         if let Some(element) = element.as_mut() {
+            let outer_light = self.vn_light_limit;
+            self.vn_put_light_limit(light_limit);
             let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                 self.with_rendered_view(view, |window| {
                     // Reopen inherited clipping and transforms in their original order.
@@ -6050,6 +6082,7 @@ impl Window {
                     });
                 });
             });
+            self.vn_put_light_limit(outer_light);
             self.next_frame.deferred_draws[ix]
                 .accessed_entities
                 .extend(accessed_entities);
@@ -6232,6 +6265,7 @@ impl Window {
                     a11y_parent: deferred_draw.a11y_parent,
                     vn_stack: deferred_draw.vn_stack.clone(),
                     element_opacity: deferred_draw.element_opacity,
+                    vn_light_limit: deferred_draw.vn_light_limit,
                     vn_clip: deferred_draw.vn_clip.clone(),
                     vn_scope: deferred_draw.vn_scope.clone(),
                     prepaint_range: deferred_draw.prepaint_range.clone(),
@@ -6472,11 +6506,19 @@ impl Window {
     }
 
     /// Resolve a text brush once at its owner, before descendant overflow masks.
+    ///
+    /// vue-native fork: its backgrounds are the owner's, so they are clipped at the owner's light
+    /// limit ([`Window::vn_with_light_limit`]), whatever limit the text painted with it has.
     pub fn vn_text_paint(
         &self,
-        fill: crate::VnTextFill,
+        mut fill: crate::VnTextFill,
         bounds: Bounds<Pixels>,
     ) -> Arc<crate::VnTextPaint> {
+        if let Some(limit) = self.next_frame.scene.vn_light_limit {
+            for background in &mut fill.backgrounds {
+                background.vn_clip_light(limit);
+            }
+        }
         let x = bounds.origin.x.0;
         let y = bounds.origin.y.0;
         let right = x + bounds.size.width.0;
@@ -7018,6 +7060,64 @@ impl Window {
         result
     }
 
+    /// vue-native fork: colours painted inside `f` are clipped per channel at `headroom`, in units
+    /// of SDR white (2.0 is twice its light), before they reach the scene. It replaces the limit
+    /// around it, as an inherited CSS value does; `None` leaves that one in force.
+    pub fn vn_with_light_limit<R>(
+        &mut self,
+        headroom: Option<f32>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(headroom) = headroom else {
+            return f(self);
+        };
+        let outer = self.vn_enter_light_limit(Some(headroom));
+        let result = f(self);
+        self.vn_leave_light_limit(outer);
+        result
+    }
+
+    /// vue-native fork: the limit outside every [`Window::vn_with_light_limit`], from the next
+    /// frame, or from now when called before anything paints (in a view's `render`). A limit that
+    /// is not a finite number bounds nothing.
+    pub fn vn_set_light_base(&mut self, headroom: Option<f32>) {
+        let headroom = headroom.filter(|h| h.is_finite());
+        if !self.vn_light_scoped && !self.invalidator.is_painting() {
+            self.vn_put_light_limit(headroom);
+        }
+        self.vn_light_base = headroom;
+    }
+
+    /// vue-native fork: the limit colours painted now are clipped at, and the one outside every
+    /// element's: a cached view replays only under both as recorded.
+    pub(crate) fn vn_light_limits(&self) -> [Option<f32>; 2] {
+        [self.vn_light_limit, self.vn_light_base]
+    }
+
+    /// vue-native fork: [`Window::vn_with_light_limit`] as a pair of calls; returns what
+    /// [`Window::vn_leave_light_limit`] puts back.
+    pub(crate) fn vn_enter_light_limit(&mut self, headroom: Option<f32>) -> (Option<f32>, bool) {
+        let outer = (self.vn_light_limit, self.vn_light_scoped);
+        if headroom.is_some() {
+            self.vn_put_light_limit(headroom);
+            self.vn_light_scoped = true;
+        }
+        outer
+    }
+
+    /// vue-native fork: the other half of [`Window::vn_enter_light_limit`].
+    pub(crate) fn vn_leave_light_limit(&mut self, (limit, scoped): (Option<f32>, bool)) {
+        self.vn_put_light_limit(limit);
+        self.vn_light_scoped = scoped;
+    }
+
+    /// A limit that is not a finite number bounds nothing.
+    pub(crate) fn vn_put_light_limit(&mut self, headroom: Option<f32>) {
+        let headroom = headroom.filter(|h| h.is_finite());
+        self.vn_light_limit = headroom;
+        self.next_frame.scene.vn_light_limit = headroom.map(crate::vn_srgb_encode);
+    }
+
     /// vue-native fork: [`Window::with_absolute_element_transform`] for the
     /// opacity a deferred draw captured where it was deferred from.
     fn with_absolute_element_opacity<R>(
@@ -7400,6 +7500,7 @@ impl Window {
             a11y_parent: self.a11y.is_active().then(|| self.a11y.nodes.current_id()),
             vn_stack: stack_key,
             element_opacity: self.element_opacity,
+            vn_light_limit: self.vn_light_limit,
             vn_clip: if content_mask.is_some() {
                 self.vn_clip_stack.clone()
             } else {

@@ -128,6 +128,9 @@ pub struct Scene {
     vn_underlays_submitted: Cell<bool>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
+    /// vue-native fork: the brightest a colour inserted now may be, sRGB-encoded with 1.0 for SDR
+    /// white ([`crate::Window::vn_with_light_limit`]); `None` keeps colours as painted.
+    pub(crate) vn_light_limit: Option<f32>,
 }
 
 /// vue-native fork: what a captured group knows of the element it holds.
@@ -1312,6 +1315,9 @@ impl Scene {
         mut animation: SpriteAnimation,
     ) {
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+        if let Some(limit) = self.vn_light_limit {
+            sprite.color = sprite.color.vn_clip_light(limit);
+        }
         animation.base_color = sprite.color;
         if self.try_insert_primitive(sprite.into()) {
             self.animations.push(animation);
@@ -1478,10 +1484,13 @@ impl Scene {
     }
 
     /// Returns whether the primitive was kept, rather than clipped away.
-    fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+    fn try_insert_primitive(&mut self, mut primitive: Primitive) -> bool {
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
+        }
+        if let Some(limit) = self.vn_light_limit {
+            primitive.vn_clip_light(limit);
         }
 
         let kind = primitive.kind();
@@ -1557,6 +1566,8 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        // vue-native fork: what was recorded is clipped at the limit it was painted under already.
+        let light_limit = self.vn_light_limit.take();
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -1584,6 +1595,7 @@ impl Scene {
                 }
             }
         }
+        self.vn_light_limit = light_limit;
     }
 
     pub fn finish(&mut self) {
@@ -1834,6 +1846,27 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    /// vue-native fork: [`Hsla::vn_clip_light`] on every colour the primitive paints with.
+    fn vn_clip_light(&mut self, limit: f32) {
+        match self {
+            Primitive::Shadow(shadow) => shadow.color = shadow.color.vn_clip_light(limit),
+            Primitive::Quad(quad) => {
+                quad.background.vn_clip_light(limit);
+                quad.border_color = quad.border_color.vn_clip_light(limit);
+            }
+            Primitive::BackdropBlurRect(rect) => rect.tint = rect.tint.vn_clip_light(limit),
+            Primitive::Path(path) => path.paint.color.vn_clip_light(limit),
+            Primitive::Underline(underline) => {
+                underline.color = underline.color.vn_clip_light(limit)
+            }
+            Primitive::MonochromeSprite(sprite) => sprite.color = sprite.color.vn_clip_light(limit),
+            Primitive::SubpixelSprite(sprite) => sprite.color = sprite.color.vn_clip_light(limit),
+            Primitive::PolychromeSprite(sprite) => sprite.tint = sprite.tint.vn_clip_light(limit),
+            Primitive::NativeView(view) => view.background = view.background.vn_clip_light(limit),
+            Primitive::EffectQuad(..) | Primitive::Surface(_) => {}
+        }
+    }
+
     pub(crate) fn kind(&self) -> PrimitiveKind {
         match self {
             Primitive::Shadow(_) => PrimitiveKind::Shadow,
@@ -4354,5 +4387,293 @@ mod vn_color_group_tests {
             layer.bounds.size,
             size(ScaledPixels(200.), ScaledPixels(200.))
         );
+    }
+
+    /// Light `v` times SDR white in red, `v / 2` in green and a dim blue, as the scene holds it.
+    fn tinted(v: f32) -> Hsla {
+        crate::Rgba {
+            r: crate::vn_srgb_encode(v),
+            g: crate::vn_srgb_encode(v / 2.),
+            b: crate::vn_srgb_encode(0.5),
+            a: 1.,
+        }
+        .into()
+    }
+
+    /// Paints one primitive of every kind that carries a colour, each in `tinted(6.)`.
+    fn paint_every_kind(scene: &mut Scene) {
+        let bounds = rectangle();
+        let mask = ContentMask {
+            bounds,
+            ..Default::default()
+        };
+        let colour = tinted(6.);
+        let tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: crate::AtlasTextureKind::Monochrome,
+            },
+            tile_id: crate::TileId(0),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(2.),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask: mask,
+            color: colour,
+            shape_bounds: bounds,
+            shape_corner_radii: Corners::default(),
+            inset: 0,
+            pad: 0,
+            transformation: TransformationMatrix::unit(),
+            element_bounds: bounds,
+            corner_shapes: Default::default(),
+        });
+        scene.insert_primitive(Quad {
+            bounds,
+            content_mask: mask,
+            background: colour.into(),
+            border_color: colour,
+            ..Default::default()
+        });
+        scene.insert_primitive(Quad {
+            bounds,
+            content_mask: mask,
+            background: crate::linear_gradient(
+                90.,
+                crate::linear_color_stop(colour, 0.),
+                crate::linear_color_stop(colour, 1.),
+            ),
+            ..Default::default()
+        });
+        scene.insert_primitive(BackdropBlurRect {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            corner_radii: Corners::default(),
+            blur_radius: ScaledPixels(4.),
+            opacity: 1.,
+            tint: colour,
+            corner_shapes: Default::default(),
+        });
+        let mut path = crate::PathBuilder::fill();
+        path.move_to(point(Pixels(0.), Pixels(0.)));
+        path.line_to(point(Pixels(50.), Pixels(0.)));
+        path.line_to(point(Pixels(0.), Pixels(50.)));
+        path.close();
+        scene.insert_primitive(PaintedPath::new(
+            path.build().unwrap(),
+            1.,
+            ContentMask {
+                bounds: Bounds::new(
+                    point(Pixels(0.), Pixels(0.)),
+                    size(Pixels(100.), Pixels(100.)),
+                ),
+                ..Default::default()
+            },
+            colour.into(),
+        ));
+        scene.insert_primitive(Underline {
+            order: 0,
+            pad: 0,
+            bounds,
+            content_mask: mask,
+            color: colour,
+            thickness: ScaledPixels(1.),
+            wavy: false.into(),
+            transformation: TransformationMatrix::unit(),
+        });
+        let mono = MonochromeSprite {
+            order: 0,
+            raw_coverage: false.into(),
+            tile,
+            bounds,
+            content_mask: mask,
+            color: colour,
+            transformation: TransformationMatrix::unit(),
+            animation: SpriteAnimationId::NONE,
+            pad: 0,
+        };
+        scene.insert_primitive(mono);
+        scene.insert_animated_sprite(
+            mono,
+            SpriteAnimation::new(
+                crate::TimedTransformation::new(std::time::Duration::from_secs(1)),
+                point(Pixels(5.), Pixels(5.)),
+                1.,
+            ),
+        );
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            bounds,
+            content_mask: mask,
+            color: colour,
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            tile,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds,
+            content_mask: mask,
+            corner_radii: Corners::default(),
+            transformation: TransformationMatrix::unit(),
+            tint: colour,
+            corner_shapes: Default::default(),
+        });
+        scene.insert_primitive(PaintNativeView {
+            order: 0,
+            id: NativeViewId::for_test(1),
+            hitbox_id: HitboxId::placeholder(),
+            bounds,
+            content_mask: mask,
+            background: colour,
+        });
+    }
+
+    /// Every colour the scene holds after [`paint_every_kind`], named by where it is.
+    fn every_colour(scene: &Scene) -> Vec<(&'static str, Hsla)> {
+        let mut all = vec![];
+        all.extend(scene.shadows.iter().map(|s| ("shadow", s.color)));
+        for quad in &scene.quads {
+            all.extend(quad.background.as_solid().map(|c| ("quad", c)));
+            if quad.background.as_solid().is_some() {
+                all.push(("border", quad.border_color));
+            }
+            all.extend(
+                quad.background
+                    .live_stops()
+                    .iter()
+                    .map(|s| ("stop", s.color)),
+            );
+        }
+        all.extend(
+            scene
+                .backdrop_blur_rects
+                .iter()
+                .map(|r| ("blur tint", r.tint)),
+        );
+        for path in &scene.paths {
+            all.push(("path", path.paint.color.solid));
+        }
+        all.extend(scene.underlines.iter().map(|u| ("underline", u.color)));
+        all.extend(
+            scene
+                .monochrome_sprites
+                .iter()
+                .map(|s| ("monochrome", s.color)),
+        );
+        all.extend(scene.animations.iter().map(|a| ("animation", a.base_color)));
+        all.extend(scene.subpixel_sprites.iter().map(|s| ("subpixel", s.color)));
+        all.extend(
+            scene
+                .polychrome_sprites
+                .iter()
+                .map(|s| ("polychrome", s.tint)),
+        );
+        all.extend(
+            scene
+                .native_views
+                .iter()
+                .map(|v| ("native view", v.background)),
+        );
+        all
+    }
+
+    fn assert_light(scene: &Scene, want: [f32; 3]) {
+        let all = every_colour(scene);
+        let kinds: std::collections::BTreeSet<_> = all.iter().map(|c| c.0).collect();
+        assert_eq!(kinds.len(), 12, "{kinds:?}");
+        assert!(all.iter().filter(|c| c.0 == "stop").count() >= 2);
+        let want = want.map(crate::vn_srgb_encode);
+        for (kind, colour) in all {
+            let c = crate::Rgba::from(colour);
+            let got = [c.r, c.g, c.b];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+                "{kind}: {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    /// Each kind is clipped per channel at the limit: the red and green above it fall to it, the
+    /// blue below it stays.
+    #[test]
+    fn every_primitive_kind_is_clipped_at_the_light_limit() {
+        let mut scene = Scene::default();
+        scene.vn_light_limit = Some(crate::vn_srgb_encode(2.));
+        paint_every_kind(&mut scene);
+        scene.vn_light_limit = None;
+        scene.finish();
+        assert_light(&scene, [2., 2., 0.5]);
+
+        let mut free = Scene::default();
+        paint_every_kind(&mut free);
+        free.finish();
+        assert_light(&free, [6., 3., 0.5]);
+    }
+
+    /// Text painted with its owner's brush shows the owner's backgrounds whatever limit each run
+    /// paints under: the owner clipped them (`Window::vn_text_paint`), and one source serves all.
+    #[test]
+    fn text_runs_under_different_limits_share_their_owners_brush() {
+        let four = crate::vn_srgb_encode(4.);
+        let mut text = text_mask(7);
+        Arc::make_mut(text.text_paint.as_mut().unwrap())
+            .fill
+            .backgrounds = vec![
+            Hsla::from(crate::Rgba {
+                r: four,
+                g: four,
+                b: four,
+                a: 1.,
+            })
+            .into(),
+        ];
+        let mut scene = Scene::default();
+        for limit in [1., 4.] {
+            scene.vn_light_limit = Some(crate::vn_srgb_encode(limit));
+            scene.vn_push_isolation(text.clone());
+            paint(&mut scene);
+            scene.vn_pop_isolation();
+        }
+        scene.vn_light_limit = None;
+        scene.finish();
+        assert_eq!(scene.vn_text_backgrounds.len(), 1, "one source");
+        let got = crate::Rgba::from(scene.vn_text_backgrounds[0].background.solid).r;
+        assert!((got - four).abs() < 1e-5, "{got}");
+    }
+
+    /// A replay keeps the limit the replayed paint was recorded under, whatever is in force where
+    /// it is replayed: a cached view under a lower limit than its own.
+    #[test]
+    fn a_replay_is_not_clipped_again() {
+        let mut first = Scene::default();
+        first.vn_light_limit = Some(crate::vn_srgb_encode(4.));
+        paint_every_kind(&mut first);
+        let end = first.paint_operations.len();
+        first.vn_light_limit = None;
+        first.finish();
+        assert_light(&first, [4., 3., 0.5]);
+
+        let mut second = Scene::default();
+        second.vn_light_limit = Some(crate::vn_srgb_encode(1.));
+        second.replay(0..end, &first);
+        assert_eq!(
+            second.vn_light_limit,
+            Some(1.),
+            "the limit is back after the replay"
+        );
+        second.vn_light_limit = None;
+        second.finish();
+        assert_light(&second, [4., 3., 0.5]);
     }
 }

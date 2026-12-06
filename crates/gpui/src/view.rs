@@ -340,6 +340,8 @@ struct ViewElementCacheKey {
     /// vue-native fork: the `clip-path` shapes around the view, which its
     /// hitboxes carry (`Window::vn_with_clip_shape`).
     vn_clip: Option<std::sync::Arc<crate::VnClipNode>>,
+    /// vue-native fork: [`Window::vn_light_limits`], which clipped the colours recorded.
+    vn_light: [Option<f32>; 2],
     /// vue-native fork: how far the view's unrounded layout origin lies from its snapped one,
     /// in device pixels, which decides where the edges inside it snap.
     layout_fract: Point<f32>,
@@ -570,6 +572,7 @@ fn prepaint_view(
                 let opacity = window.element_opacity();
                 let transform = window.element_transform();
                 let vn_clip = window.vn_clip_stack.clone();
+                let vn_light = window.vn_light_limits();
 
                 // Opacity is compared by bits so that a NaN opacity still matches itself
                 // and the view keeps using its cache.
@@ -580,6 +583,11 @@ fn prepaint_view(
                     && element_state.cache_key.opacity.to_bits() == opacity.to_bits()
                     && element_state.cache_key.transform == transform
                     && crate::VnClipNode::same(&element_state.cache_key.vn_clip, &vn_clip)
+                    && element_state
+                        .cache_key
+                        .vn_light
+                        .map(|l| l.map(f32::to_bits))
+                        == vn_light.map(|l| l.map(f32::to_bits))
                     && element_state.cache_key.layout_fract.map(f32::to_bits)
                         == layout_fract.map(f32::to_bits)
                     && element_state.cache_key.layout_size.map(|v| v.0.to_bits())
@@ -629,6 +637,7 @@ fn prepaint_view(
                             opacity,
                             transform,
                             vn_clip,
+                            vn_light,
                             layout_fract,
                             layout_size,
                         },
@@ -671,12 +680,13 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let vn_light = window.vn_light_limits();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
                     // isn't known until prepaint finishes. The key records what was
                     // actually painted, and output replayed under a different opacity is
-                    // redrawn on the next frame.
+                    // redrawn on the next frame. vue-native fork: the light limits too.
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
@@ -684,9 +694,13 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.vn_light = vn_light;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                        let light_bits = |l: [Option<f32>; 2]| l.map(|l| l.map(f32::to_bits));
+                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits()
+                            || light_bits(element_state.cache_key.vn_light) != light_bits(vn_light)
+                        {
                             window.request_animation_frame();
                         }
                     }

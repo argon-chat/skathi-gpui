@@ -74,7 +74,9 @@ fn apply_alpha_correction3(a: vec3<f32>, b: vec3<f32>, g: vec4<f32>) -> vec3<f32
     return a + a * (1.0 - a) * correction;
 }
 
-fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>, luminance: u32) -> f32 {
+fn apply_contrast_and_gamma_correction(sample: f32, glyph_color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>, luminance: u32) -> f32 {
+    // vue-native fork: a glyph brighter than SDR white is corrected as white.
+    let color = saturate(glyph_color);
     let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, luminance);
     let brightness = color_brightness(color);
 
@@ -82,7 +84,8 @@ fn apply_contrast_and_gamma_correction(sample: f32, color: vec3<f32>, enhanced_c
     return apply_alpha_correction(contrasted, brightness, gamma_ratios);
 }
 
-fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>, luminance: u32) -> vec3<f32> {
+fn apply_contrast_and_gamma_correction3(sample: vec3<f32>, glyph_color: vec3<f32>, enhanced_contrast_factor: f32, gamma_ratios: vec4<f32>, luminance: u32) -> vec3<f32> {
+    let color = saturate(glyph_color);
     let enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, luminance);
 
     let contrasted = enhance_contrast3(sample, enhanced_contrast);

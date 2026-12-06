@@ -2137,6 +2137,12 @@ fragment float4 backdrop_linear_fragment(
   return float4(light, frame.a);
 }
 
+// vue-native: the light limit of an EDR frame, which the pipeline's `min`
+// blending holds every colour channel at.
+fragment float4 vn_light_limit_fragment(constant float *limit [[buffer(0)]]) {
+  return float4(*limit);
+}
+
 fragment float4 frame_copy_fragment(
     BackdropPassVertexOutput input [[stage_in]],
     texture2d<float> source [[texture(BackdropTextureIndex_Processed)]]) {

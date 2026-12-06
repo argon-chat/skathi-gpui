@@ -277,6 +277,8 @@ struct WgpuRendererCore {
     target_format: wgpu::TextureFormat,
     sdr_format: wgpu::TextureFormat,
     hdr: Option<Box<hdr::HdrState>>,
+    /// vue-native fork: [`WgpuRenderer::vn_set_live_headroom`].
+    live_headroom: Option<f32>,
     max_texture_size: u32,
 }
 
@@ -324,6 +326,7 @@ pub struct WgpuRenderer {
     /// The surface takes half float in extended linear sRGB.
     hdr_capable: bool,
     hdr: Option<HdrOutput>,
+    live_headroom: Option<f32>,
 }
 
 impl WgpuRenderer {
@@ -589,7 +592,18 @@ impl WgpuRenderer {
             sdr_format: surface_format,
             hdr_capable,
             hdr: None,
+            live_headroom: None,
         })
+    }
+
+    /// vue-native fork: while the output is HDR, no channel is shown brighter than `headroom`, in
+    /// units of SDR white: the display's current headroom. `None` bounds it by the headroom the
+    /// output asked for (`HdrOutput::content_headroom`).
+    pub fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
+        if let Some(core) = self.core_mut() {
+            core.live_headroom = headroom;
+        }
     }
 
     /// Outputs half float in extended linear sRGB while `output` is set, when
@@ -1378,6 +1392,7 @@ impl WgpuRendererCore {
             target_format,
             sdr_format: target_format,
             hdr: None,
+            live_headroom: None,
             max_texture_size,
         };
         core.warm_backdrop();
@@ -2303,6 +2318,7 @@ impl WgpuRenderer {
 
         let is_bgr = self.is_bgr;
         let hdr = self.hdr;
+        let live_headroom = self.live_headroom;
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2314,6 +2330,7 @@ impl WgpuRenderer {
         )?;
         self.set_subpixel_layout(is_bgr);
         self.set_hdr_output(hdr);
+        self.vn_set_live_headroom(live_headroom);
 
         log::info!("GPU recovery complete");
         Ok(())
@@ -2360,6 +2377,12 @@ pub struct WgpuHeadlessRenderer {
     any(test, feature = "bench-support", feature = "test-support")
 ))]
 impl WgpuHeadlessRenderer {
+    /// vue-native fork: [`WgpuRenderer::vn_set_live_headroom`] for an offscreen test.
+    #[cfg(test)]
+    fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.core.live_headroom = headroom;
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let (context, target_format) = WgpuContext::new_headless()?;
         // The device may be shared with earlier renderers; observe only errors raised from
@@ -2981,6 +3004,28 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a GPU adapter; run explicitly for renderer qualification"]
+    fn hdr_output_is_bounded_by_the_live_headroom() -> anyhow::Result<()> {
+        use gpui::hdr_test_scene::{self as hdr_tests, HEIGHT, SDR_WHITE, WIDTH};
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let scene = hdr_tests::scene(&*renderer.core.atlas)?;
+        let size = gpui::size(
+            gpui::DevicePixels(WIDTH as i32),
+            gpui::DevicePixels(HEIGHT as i32),
+        );
+        renderer.vn_set_live_headroom(Some(2.0));
+        let (_, output) = renderer.render_hdr(
+            &scene,
+            size,
+            HdrOutput {
+                sdr_white: SDR_WHITE,
+                content_headroom: 4.0,
+            },
+        )?;
+        hdr_tests::check_live_bound(&output, 2.0)
+    }
+
+    #[test]
     fn hdr_output_preserves_signed_surfaces() -> anyhow::Result<()> {
         use gpui::PlatformHeadlessRenderer as _;
         use gpui::hdr_test_scene::{self as hdr_tests, HEIGHT, SDR_WHITE, SIGNED_WIDTH};
@@ -3035,6 +3080,14 @@ mod tests {
     #[test]
     fn vn_layer_shader_is_valid_wgsl() {
         validate_wgsl(VN_LAYER_SHADERS, naga::valid::Capabilities::empty());
+    }
+
+    #[test]
+    fn hdr_output_shader_is_valid_wgsl() {
+        validate_wgsl(
+            include_str!("hdr_output.wgsl"),
+            naga::valid::Capabilities::empty(),
+        );
     }
 
     fn validate_wgsl(source: &str, capabilities: naga::valid::Capabilities) {

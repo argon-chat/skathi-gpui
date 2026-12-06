@@ -1,7 +1,8 @@
 // vue-native fork: an HDR window's last pass. The scene blends in sRGB-encoded
 // space, as it does on an 8-bit surface, into a half-float target whose values
 // may exceed 1.0; this linearises it into the extended linear sRGB surface,
-// with SDR white at `sdr_white` (SDR white nits / 80).
+// with SDR white at `sdr_white` (SDR white nits / 80), no channel brighter
+// than `light_limit`, the display's current headroom sRGB-encoded.
 //
 // On a premultiplied surface the value up to SDR white is decoded as it is
 // stored, as the compositor decodes an 8-bit surface: un-premultiplying first
@@ -12,8 +13,8 @@
 struct HdrOutput {
     sdr_white: f32,
     premultiplied: u32,
-    pad0: u32,
-    pad1: u32,
+    light_limit: f32,
+    pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: HdrOutput;
@@ -38,14 +39,19 @@ fn hdr_decode(encoded: vec3<f32>) -> vec3<f32> {
 fn fs_hdr_output(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let color = textureLoad(hdr_scene, vec2<i32>(position.xy), 0);
     let alpha = saturate(color.a);
+    // Above SDR white a channel is held at the limit; a NaN falls to SDR white, as it did before
+    // the limit.
+    let limit = vec3<f32>(max(params.light_limit, 1.0));
     if (params.premultiplied == 0u) {
-        return vec4<f32>(hdr_decode(color.rgb) * params.sdr_white, alpha);
+        let above = min(max(color.rgb, vec3<f32>(1.0)), limit);
+        let light = hdr_decode(min(color.rgb, vec3<f32>(1.0))) + hdr_decode(above) - 1.0;
+        return vec4<f32>(light * params.sdr_white, alpha);
     }
     var straight = vec3<f32>(0.0);
     if (alpha > 0.0) {
         straight = color.rgb / alpha;
     }
-    let light = hdr_decode(min(color.rgb, vec3<f32>(alpha)))
-        + (hdr_decode(max(straight, vec3<f32>(1.0))) - 1.0) * alpha;
+    let above = min(max(straight, vec3<f32>(1.0)), limit);
+    let light = hdr_decode(min(color.rgb, vec3<f32>(alpha))) + (hdr_decode(above) - 1.0) * alpha;
     return vec4<f32>(light * params.sdr_white, alpha);
 }

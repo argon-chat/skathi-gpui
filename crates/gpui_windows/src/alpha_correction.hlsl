@@ -46,6 +46,8 @@ float3 apply_alpha_correction3(float3 a, float3 b, float4 g) {
 }
 
 float apply_contrast_and_gamma_correction(float sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios, uint luminance) {
+    // vue-native fork: a glyph brighter than SDR white is corrected as white.
+    color = saturate(color);
     float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, luminance);
     float brightness = color_brightness(color);
 
@@ -54,6 +56,8 @@ float apply_contrast_and_gamma_correction(float sample, float3 color, float enha
 }
 
 float3 apply_contrast_and_gamma_correction3(float3 sample, float3 color, float enhanced_contrast_factor, float4 gamma_ratios, uint luminance) {
+    // vue-native fork: a glyph brighter than SDR white is corrected as white.
+    color = saturate(color);
     float enhanced_contrast = light_on_dark_contrast(enhanced_contrast_factor, color, luminance);
 
     float3 contrasted = enhance_contrast3(sample, enhanced_contrast);
