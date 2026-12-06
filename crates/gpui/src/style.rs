@@ -860,6 +860,10 @@ pub struct Style {
 
     /// vue-native fork: the brightest the element and its subtree may paint a colour, in units of
     /// SDR white ([`Window::vn_with_light_limit`]); `None` keeps the limit around it.
+    ///
+    /// A draw deferred from the subtree takes the limit it had in prepaint, which knows no hover,
+    /// active or drag-over refinement: set this in the base style, since such a refinement of it
+    /// does not reach deferred descendants. A cached view under one is drawn again the frame after.
     pub vn_light_limit: Option<f32>,
 
     /// vue-native fork: paint this element into the snapshot of this id
@@ -4799,6 +4803,70 @@ mod vn_light_limit_tests {
         cx.run_until_parked();
         assert_eq!(renders.get(), 1, "the inner view is replayed, not rendered");
         assert!((brightest(cx) - want).abs() < 1e-4, "{}", brightest(cx));
+    }
+
+    struct HoverOuter {
+        inner: crate::Entity<Plain>,
+    }
+
+    impl Render for HoverOuter {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            window.vn_set_light_base(Some(16.));
+            div()
+                .size(px(100.))
+                .hover(|mut style| {
+                    style.vn_light_limit = Some(1.);
+                    style
+                })
+                .child(
+                    self.inner
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(20.))),
+                )
+        }
+    }
+
+    struct Plain;
+
+    impl Render for Plain {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(20.)).bg(light(8.))
+        }
+    }
+
+    /// The brightest red channel the window painted on a frame drawn now.
+    fn draw_brightest(window: crate::WindowHandle<HoverOuter>, cx: &mut TestAppContext) -> f32 {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.draw(cx).clear(cx);
+            window
+                .painted_quads()
+                .iter()
+                .map(|q| Rgba::from(q.background.solid).r)
+                .fold(0., f32::max)
+        })
+        .unwrap()
+    }
+
+    /// A cached view without a limit of its own, under an ancestor whose hover style sets one:
+    /// the hover applies only in paint, so the frame that replays the view under it draws again.
+    #[gpui::test]
+    fn a_cached_view_follows_a_limit_its_ancestor_sets_in_paint(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(300.), px(300.)), |_, cx| HoverOuter {
+            inner: cx.new(|_| Plain),
+        });
+        cx.run_until_parked();
+        let near = |got: f32, light: f32| (got - vn_srgb_encode(light)).abs() < 1e-4;
+        assert!(near(draw_brightest(window, cx), 8.));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.simulate_mouse_move(crate::point(px(10.), px(10.)), cx)
+        })
+        .unwrap();
+        // Prepaint saw no hover and replays the recording, and asks for the next frame.
+        let replayed = draw_brightest(window, cx);
+        assert!(near(replayed, 8.), "{replayed}");
+        let hovered = draw_brightest(window, cx);
+        assert!(near(hovered, 1.), "{hovered}");
     }
 
     struct Brushes {

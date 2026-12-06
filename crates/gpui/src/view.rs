@@ -680,12 +680,13 @@ fn paint_view(
 
                     let paint_start = window.paint_index();
                     let opacity = window.element_opacity();
+                    let vn_light = window.vn_light_limits();
 
                     // Prepaint can only predict the opacity paint applies: an ancestor's
                     // hover or drag-over style depends on this frame's hit test, which
                     // isn't known until prepaint finishes. The key records what was
                     // actually painted, and output replayed under a different opacity is
-                    // redrawn on the next frame.
+                    // redrawn on the next frame. vue-native fork: the light limits too.
                     if let Some(element) = element {
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         let ((), accessed_entities) =
@@ -693,9 +694,13 @@ fn paint_view(
                         element_state.accessed_entities.extend(accessed_entities);
                         window.refreshing = refreshing;
                         element_state.cache_key.opacity = opacity;
+                        element_state.cache_key.vn_light = vn_light;
                     } else {
                         window.reuse_paint(element_state.paint_range.clone());
-                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits() {
+                        let light_bits = |l: [Option<f32>; 2]| l.map(|l| l.map(f32::to_bits));
+                        if element_state.cache_key.opacity.to_bits() != opacity.to_bits()
+                            || light_bits(element_state.cache_key.vn_light) != light_bits(vn_light)
+                        {
                             window.request_animation_frame();
                         }
                     }
