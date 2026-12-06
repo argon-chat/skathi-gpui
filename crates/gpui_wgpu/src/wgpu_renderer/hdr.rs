@@ -17,7 +17,22 @@ const HDR_OUTPUT_SHADER: &str = include_str!("../hdr_output.wgsl");
 struct HdrParams {
     sdr_white: f32,
     premultiplied: u32,
-    pad: [u32; 2],
+    /// The display's current headroom, sRGB-encoded; without one, the headroom the window asked
+    /// for.
+    light_limit: f32,
+    pad: u32,
+}
+
+/// vue-native fork: the live headroom as the output pass takes it, sRGB-encoded; without one,
+/// the headroom the window asked for. Never below SDR white, and SDR white for a headroom that is
+/// not a finite number.
+fn light_limit(live_headroom: Option<f32>, asked: f32) -> f32 {
+    let headroom = live_headroom.unwrap_or(asked);
+    gpui::vn_srgb_encode(if headroom.is_finite() {
+        headroom.max(1.0)
+    } else {
+        1.0
+    })
 }
 
 /// The scene blends into a half-float target in sRGB-encoded space, as on an
@@ -163,7 +178,8 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&HdrParams {
                 sdr_white: state.output.sdr_white,
                 premultiplied: premultiplied as u32,
-                pad: [0; 2],
+                light_limit: light_limit(self.live_headroom, state.output.content_headroom),
+                pad: 0,
             }),
         );
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {

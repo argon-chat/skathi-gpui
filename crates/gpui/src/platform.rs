@@ -1798,6 +1798,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_hdr_output(&self, _output: Option<HdrOutput>) -> bool {
         false
     }
+    /// vue-native fork: [`crate::Window::vn_set_live_headroom`]. macOS (Metal), D3D12 and D3D11
+    /// hold every channel of an HDR frame at it; the default does nothing.
+    fn vn_set_live_headroom(&self, _headroom: Option<f32>) {}
 
     // Linux specific methods
     fn inner_window_bounds(&self) -> WindowBounds {

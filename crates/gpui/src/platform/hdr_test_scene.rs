@@ -240,6 +240,35 @@ pub fn check(
     Ok(())
 }
 
+/// vue-native fork: `output`, the scRGB output of [`scene`] drawn with a live headroom of `live`
+/// (below the 2.5 of its brightest tile), holds no channel brighter than `live` times SDR white,
+/// holds that tile at it, and leaves SDR white where it was.
+pub fn check_live_bound(output: &[[f32; 4]], live: f32) -> Result<()> {
+    let bound = live * SDR_WHITE;
+    for (i, pixel) in output.iter().enumerate() {
+        for channel in &pixel[..3] {
+            anyhow::ensure!(
+                *channel <= bound * 1.005 + 1e-3,
+                "pixel {i}: {pixel:?} is brighter than {live} times SDR white"
+            );
+        }
+    }
+    let at = |x: u32| output[(4 * WIDTH + x) as usize];
+    for (x, expected, what) in [
+        (4, SDR_WHITE, "SDR white"),
+        (44, bound, "4.0 at headroom 2.5"),
+    ] {
+        for channel in &at(x)[..3] {
+            anyhow::ensure!(
+                (channel - expected).abs() <= expected * 0.005 + 1e-3,
+                "{what}: {:?}, expected {expected}",
+                at(x)
+            );
+        }
+    }
+    Ok(())
+}
+
 #[allow(missing_docs)]
 pub fn halves_to_pixels(halves: &[u16]) -> Vec<[f32; 4]> {
     halves

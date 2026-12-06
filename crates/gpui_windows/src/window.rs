@@ -1559,6 +1559,13 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow_mut().set_hdr_output(output)
     }
 
+    fn vn_set_live_headroom(&self, headroom: Option<f32>) {
+        self.state
+            .renderer
+            .borrow_mut()
+            .vn_set_live_headroom(headroom)
+    }
+
     #[cfg(feature = "native-dx12")]
     fn vn_composition_underlay(&self) -> Option<(usize, usize)> {
         self.state.renderer.borrow().vn_composition_underlay()

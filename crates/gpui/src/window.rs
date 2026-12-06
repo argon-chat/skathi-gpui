@@ -4846,6 +4846,13 @@ impl Window {
         self.platform_window.set_hdr_output(output)
     }
 
+    /// vue-native fork: while the window draws HDR, the display's current headroom in units of SDR
+    /// white; the renderer shows no channel brighter, whatever the scene holds. `None` for no
+    /// bound.
+    pub fn vn_set_live_headroom(&self, headroom: Option<f32>) {
+        self.platform_window.vn_set_live_headroom(headroom)
+    }
+
     /// Returns whether this window is considered to be the window
     /// that currently owns the mouse cursor.
     /// macOS also allows a nonactivating panel under the pointer to set its cursor.

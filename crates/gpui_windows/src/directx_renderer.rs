@@ -89,6 +89,9 @@ pub(crate) struct DirectXRenderer {
     /// vue-native fork: the output `Window::set_hdr_output` asked for, applied
     /// at the next render.
     hdr_wanted: Option<HdrOutput>,
+    /// vue-native fork: `Window::vn_set_live_headroom`, which the HDR output pass bounds the
+    /// scene by.
+    live_headroom: Option<f32>,
     hdr_pipeline: Option<HdrPipeline>,
 }
 
@@ -106,13 +109,28 @@ struct HdrResources {
     output: Option<ID3D11RenderTargetView>,
     scene: Option<ID3D11ShaderResourceView>,
     sdr_white: f32,
+    /// The headroom the window asked for, the bound while no live headroom is known.
+    content_headroom: f32,
 }
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct HdrParams {
     sdr_white: f32,
-    _pad: [f32; 3],
+    light_limit: f32,
+    _pad: [f32; 2],
+}
+
+/// vue-native fork: `Window::vn_set_live_headroom` as the HDR output pass takes it, sRGB-encoded;
+/// without one, the headroom the window asked for (`content_headroom`). Never below SDR white,
+/// and SDR white for a headroom that is not a finite number.
+pub(crate) fn hdr_light_limit(live_headroom: Option<f32>, asked: f32) -> f32 {
+    let headroom = live_headroom.unwrap_or(asked);
+    gpui::vn_srgb_encode(if headroom.is_finite() {
+        headroom.max(1.0)
+    } else {
+        1.0
+    })
 }
 
 /// vue-native fork: one `[SkHistory]` texture, RGBA 16-bit float.
@@ -376,6 +394,7 @@ impl DirectXRenderer {
             vn_effects: VnEffectFrame::default(),
             vn_snapshots: HashMap::default(),
             hdr_wanted: None,
+            live_headroom: None,
             hdr_pipeline: None,
         };
         log::debug!(
@@ -398,6 +417,11 @@ impl DirectXRenderer {
             .is_some_and(|resources| resources.swap_chain.cast::<IDXGISwapChain3>().is_ok());
         self.hdr_wanted = output.filter(|_| supported);
         supported
+    }
+
+    /// vue-native fork: `Window::vn_set_live_headroom`, applied at the next render.
+    pub(crate) fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
+        self.live_headroom = headroom;
     }
 
     /// vue-native fork: puts the swap chain in the format and colour space
@@ -474,7 +498,8 @@ impl DirectXRenderer {
             pipeline.params.as_ref().context("HDR params missing")?,
             &[HdrParams {
                 sdr_white: hdr.sdr_white,
-                _pad: [0.0; 3],
+                light_limit: hdr_light_limit(self.live_headroom, hdr.content_headroom),
+                _pad: [0.0; 2],
             }],
         )?;
         unsafe {
@@ -3253,6 +3278,7 @@ fn create_resources(
         output: buffer_view,
         scene: scene.srv,
         sdr_white: output.sdr_white,
+        content_headroom: output.content_headroom,
     };
     Ok((scene.texture, scene.rtv, viewport, Some(hdr)))
 }
@@ -4558,6 +4584,7 @@ pub(crate) mod effect_layer_tests {
                 vn_effects: VnEffectFrame::default(),
                 vn_snapshots: HashMap::default(),
                 hdr_wanted: None,
+                live_headroom: None,
                 hdr_pipeline: None,
             })
         }
@@ -4742,6 +4769,22 @@ pub(crate) mod effect_layer_tests {
             let again = renderer.render_to_image(&scene, opaque)?;
             assert!(again == sdr, "back on SDR, every pixel is as before");
             Ok(())
+        }
+
+        #[::core::prelude::v1::test]
+        #[ignore = "requires a D3D11 adapter; run explicitly for renderer qualification"]
+        fn d3d11_hdr_output_is_bounded_by_the_live_headroom() -> Result<()> {
+            use gpui::hdr_test_scene::{self as hdr_tests, HEIGHT, SDR_WHITE, WIDTH};
+            let mut renderer = offscreen(WIDTH, HEIGHT)?;
+            let scene = hdr_tests::scene(&*renderer.atlas)?;
+            let opaque = WindowBackgroundAppearance::Opaque;
+            assert!(renderer.set_hdr_output(Some(HdrOutput {
+                sdr_white: SDR_WHITE,
+                content_headroom: 4.0,
+            })));
+            renderer.vn_set_live_headroom(Some(2.0));
+            renderer.render(&scene, opaque)?;
+            hdr_tests::check_live_bound(&renderer.read_hdr_output()?, 2.0)
         }
 
         #[::core::prelude::v1::test]
