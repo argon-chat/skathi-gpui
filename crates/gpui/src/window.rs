@@ -7074,9 +7074,11 @@ impl Window {
     }
 
     /// vue-native fork: the limit outside every [`Window::vn_with_light_limit`], from the next
-    /// frame, or from now when called before anything paints (in a view's `render`).
+    /// frame, or from now when called before anything paints (in a view's `render`). A limit that
+    /// is not a finite number bounds nothing.
     pub fn vn_set_light_base(&mut self, headroom: Option<f32>) {
-        if self.vn_light_limit == self.vn_light_base {
+        let headroom = headroom.filter(|h| h.is_finite());
+        if self.vn_light_limit == self.vn_light_base && !self.invalidator.is_painting() {
             self.vn_put_light_limit(headroom);
         }
         self.vn_light_base = headroom;

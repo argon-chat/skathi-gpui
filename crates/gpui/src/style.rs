@@ -4842,6 +4842,77 @@ mod vn_light_limit_tests {
         assert!(checked.get());
     }
 
+    /// A base that bounds nothing (infinite) is stored as none, so the finite base a later
+    /// `render` sets bounds that very frame.
+    #[gpui::test]
+    fn a_finite_base_after_an_infinite_one_applies_on_its_frame(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(300.), px(300.)), |_, _| Page {
+            base: Some(f32::INFINITY),
+        });
+        cx.run_until_parked();
+        // Sets the page's base and draws one frame, in one go, so no other frame comes between.
+        let page_light = |base: Option<f32>, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |root, window, cx| {
+                root.downcast::<Page>().unwrap().update(cx, |page, cx| {
+                    page.base = base;
+                    cx.notify();
+                });
+                window.draw(cx).clear(cx);
+                let mut quads = window.painted_quads();
+                quads.sort_by_key(|q| q.order);
+                Rgba::from(quads[0].background.solid).r
+            })
+            .unwrap()
+        };
+        let free = page_light(Some(f32::INFINITY), cx);
+        assert!((free - vn_srgb_encode(8.)).abs() < 1e-4, "{free}");
+        let bound = page_light(Some(1.), cx);
+        assert!((bound - 1.).abs() < 1e-5, "{bound}");
+    }
+
+    struct BaseInPaint;
+
+    impl Render for BaseInPaint {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            window.vn_set_light_base(Some(4.));
+            div()
+                .size(px(100.))
+                .child(div().size(px(10.)).bg(light(8.)))
+                .child(
+                    crate::canvas(
+                        |_, _, _| (),
+                        |bounds, (), window, _| {
+                            window.vn_set_light_base(Some(1.));
+                            window.paint_quad(crate::fill(bounds, light(8.)));
+                        },
+                    )
+                    .size(px(10.)),
+                )
+                .child(div().size(px(10.)).bg(light(8.)))
+        }
+    }
+
+    /// A base set while the frame paints starts with the next frame: this one paints at one base.
+    #[gpui::test]
+    fn a_base_set_in_paint_waits_for_the_next_frame(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(300.), px(300.)), |_, _| BaseInPaint);
+        cx.run_until_parked();
+        let lights = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                let mut quads = window.painted_quads();
+                quads.sort_by_key(|q| q.order);
+                quads
+                    .iter()
+                    .map(|q| Rgba::from(q.background.solid).r)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(lights.len(), 3, "{lights:?}");
+        let four = vn_srgb_encode(4.);
+        assert!(lights.iter().all(|l| (l - four).abs() < 1e-4), "{lights:?}");
+    }
+
     #[gpui::test]
     fn without_a_limit_colours_reach_the_scene_as_painted(cx: &mut TestAppContext) {
         let quads = quads(None, cx);
