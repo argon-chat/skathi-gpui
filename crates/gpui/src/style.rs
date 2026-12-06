@@ -4801,6 +4801,47 @@ mod vn_light_limit_tests {
         assert!((brightest(cx) - want).abs() < 1e-4, "{}", brightest(cx));
     }
 
+    struct Brushes {
+        checked: std::rc::Rc<std::cell::Cell<bool>>,
+    }
+
+    impl Render for Brushes {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let checked = self.checked.clone();
+            crate::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let fill = || crate::VnTextFill {
+                        group_id: 1,
+                        backgrounds: vec![light(8.).into()],
+                    };
+                    let red = |paint: std::sync::Arc<crate::VnTextPaint>| {
+                        Rgba::from(paint.fill.backgrounds[0].as_solid().unwrap()).r
+                    };
+                    let owner =
+                        window.vn_with_light_limit(Some(2.), |w| w.vn_text_paint(fill(), bounds));
+                    assert!((red(owner) - vn_srgb_encode(2.)).abs() < 1e-5);
+                    let free = window.vn_text_paint(fill(), bounds);
+                    assert!((red(free) - vn_srgb_encode(8.)).abs() < 1e-5);
+                    checked.set(true);
+                },
+            )
+            .size(px(10.))
+        }
+    }
+
+    /// The text brush belongs to its owner, so it is clipped at the owner's limit.
+    #[gpui::test]
+    fn a_text_brush_is_clipped_at_its_owners_limit(cx: &mut TestAppContext) {
+        let checked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = checked.clone();
+        cx.open_window(size(px(100.), px(100.)), move |_, _| Brushes {
+            checked: seen,
+        });
+        cx.run_until_parked();
+        assert!(checked.get());
+    }
+
     #[gpui::test]
     fn without_a_limit_colours_reach_the_scene_as_painted(cx: &mut TestAppContext) {
         let quads = quads(None, cx);

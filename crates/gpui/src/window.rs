@@ -6501,11 +6501,19 @@ impl Window {
     }
 
     /// Resolve a text brush once at its owner, before descendant overflow masks.
+    ///
+    /// vue-native fork: its backgrounds are the owner's, so they are clipped at the owner's light
+    /// limit ([`Window::vn_with_light_limit`]), whatever limit the text painted with it has.
     pub fn vn_text_paint(
         &self,
-        fill: crate::VnTextFill,
+        mut fill: crate::VnTextFill,
         bounds: Bounds<Pixels>,
     ) -> Arc<crate::VnTextPaint> {
+        if let Some(limit) = self.next_frame.scene.vn_light_limit {
+            for background in &mut fill.backgrounds {
+                background.vn_clip_light(limit);
+            }
+        }
         let x = bounds.origin.x.0;
         let y = bounds.origin.y.0;
         let right = x + bounds.size.width.0;

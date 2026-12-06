@@ -825,7 +825,6 @@ impl Scene {
     /// Backdrop Root, Filter Effects 2 §3.1). The same group is where filters
     /// on an element's own painting would apply.
     pub fn vn_push_isolation(&mut self, isolation: VnIsolation) {
-        let isolation = self.vn_clip_text_light(isolation);
         self.paint_operations
             .push(PaintOperation::VnStartIsolation(isolation.clone()));
         let mut saved = VnGroupLists::default();
@@ -851,24 +850,6 @@ impl Scene {
             context,
             mask: None,
         });
-    }
-
-    /// vue-native fork: the text backgrounds of `isolation` clipped at the light limit, so a replay
-    /// of it keeps the limit it was painted under.
-    fn vn_clip_text_light(&self, mut isolation: VnIsolation) -> VnIsolation {
-        let (Some(limit), Some(text)) = (self.vn_light_limit, &isolation.text_paint) else {
-            return isolation;
-        };
-        let mut backgrounds = text.fill.backgrounds.clone();
-        for background in &mut backgrounds {
-            background.vn_clip_light(limit);
-        }
-        if backgrounds != text.fill.backgrounds {
-            let mut text = (**text).clone();
-            text.fill.backgrounds = backgrounds;
-            isolation.text_paint = Some(std::sync::Arc::new(text));
-        }
-        isolation
     }
 
     /// vue-native fork: opens the group `effect`'s draws read as their content;
@@ -4556,11 +4537,6 @@ mod vn_color_group_tests {
             content_mask: mask,
             background: colour,
         });
-        let mut text = text_mask(7);
-        let paint = text.text_paint.as_mut().unwrap();
-        Arc::make_mut(paint).fill.backgrounds = vec![colour.into()];
-        scene.vn_push_isolation(text);
-        scene.vn_pop_isolation();
     }
 
     /// Every colour the scene holds after [`paint_every_kind`], named by where it is.
@@ -4609,19 +4585,13 @@ mod vn_color_group_tests {
                 .iter()
                 .map(|v| ("native view", v.background)),
         );
-        all.extend(
-            scene
-                .vn_text_backgrounds
-                .iter()
-                .map(|t| ("text", t.background.solid)),
-        );
         all
     }
 
     fn assert_light(scene: &Scene, want: [f32; 3]) {
         let all = every_colour(scene);
         let kinds: std::collections::BTreeSet<_> = all.iter().map(|c| c.0).collect();
-        assert_eq!(kinds.len(), 13, "{kinds:?}");
+        assert_eq!(kinds.len(), 12, "{kinds:?}");
         assert!(all.iter().filter(|c| c.0 == "stop").count() >= 2);
         let want = want.map(crate::vn_srgb_encode);
         for (kind, colour) in all {
@@ -4649,6 +4619,37 @@ mod vn_color_group_tests {
         paint_every_kind(&mut free);
         free.finish();
         assert_light(&free, [6., 3., 0.5]);
+    }
+
+    /// Text painted with its owner's brush shows the owner's backgrounds whatever limit each run
+    /// paints under: the owner clipped them (`Window::vn_text_paint`), and one source serves all.
+    #[test]
+    fn text_runs_under_different_limits_share_their_owners_brush() {
+        let four = crate::vn_srgb_encode(4.);
+        let mut text = text_mask(7);
+        Arc::make_mut(text.text_paint.as_mut().unwrap())
+            .fill
+            .backgrounds = vec![
+            Hsla::from(crate::Rgba {
+                r: four,
+                g: four,
+                b: four,
+                a: 1.,
+            })
+            .into(),
+        ];
+        let mut scene = Scene::default();
+        for limit in [1., 4.] {
+            scene.vn_light_limit = Some(crate::vn_srgb_encode(limit));
+            scene.vn_push_isolation(text.clone());
+            paint(&mut scene);
+            scene.vn_pop_isolation();
+        }
+        scene.vn_light_limit = None;
+        scene.finish();
+        assert_eq!(scene.vn_text_backgrounds.len(), 1, "one source");
+        let got = crate::Rgba::from(scene.vn_text_backgrounds[0].background.solid).r;
+        assert!((got - four).abs() < 1e-5, "{got}");
     }
 
     /// A replay keeps the limit the replayed paint was recorded under, whatever is in force where
