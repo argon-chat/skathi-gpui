@@ -4981,6 +4981,43 @@ mod vn_light_limit_tests {
         assert!(lights.iter().all(|l| (l - four).abs() < 1e-4), "{lights:?}");
     }
 
+    struct BaseInScope;
+
+    impl Render for BaseInScope {
+        fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            window.vn_set_light_base(Some(4.));
+            let mut scope = div()
+                .size(px(100.))
+                .child(crate::canvas(
+                    |_, window, _| window.vn_set_light_base(Some(1.)),
+                    |_, (), _, _| (),
+                ))
+                .child(deferred(div().size(px(10.)).bg(light(8.))));
+            scope.style().vn_light_limit = Some(4.);
+            scope
+        }
+    }
+
+    /// An element's own limit stays its own when it equals the base and the base then changes:
+    /// what is deferred from inside it afterwards still paints under the element's.
+    #[gpui::test]
+    fn a_base_set_inside_an_equal_limit_leaves_that_limit(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(300.), px(300.)), |_, _| BaseInScope);
+        cx.run_until_parked();
+        let lights = cx
+            .update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window
+                    .painted_quads()
+                    .iter()
+                    .map(|q| Rgba::from(q.background.solid).r)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(lights.len(), 1, "{lights:?}");
+        assert!((lights[0] - vn_srgb_encode(4.)).abs() < 1e-4, "{lights:?}");
+    }
+
     #[gpui::test]
     fn without_a_limit_colours_reach_the_scene_as_painted(cx: &mut TestAppContext) {
         let quads = quads(None, cx);

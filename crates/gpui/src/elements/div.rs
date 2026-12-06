@@ -2675,7 +2675,7 @@ impl Interactivity {
                                     })
                                 },
                             );
-                            window.vn_put_light_limit(outer_light);
+                            window.vn_leave_light_limit(outer_light);
                             result
                         })
                     })

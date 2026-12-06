@@ -1802,6 +1802,9 @@ pub struct Window {
     /// vue-native fork: [`Window::vn_light_limit`] outside every element's
     /// ([`Window::vn_set_light_base`]).
     vn_light_base: Option<f32>,
+    /// vue-native fork: whether an element's own limit is in force, which a new base must not
+    /// replace even when the two are the same number.
+    vn_light_scoped: bool,
     /// vue-native fork: the opacity the enclosing content-effect groups take
     /// off their content ([`Window::vn_with_effect_content`] paints it at 1 and
     /// composites the group at that opacity), multiplied. 1 outside any.
@@ -3233,6 +3236,7 @@ impl Window {
             element_opacity: 1.0,
             vn_light_limit: None,
             vn_light_base: None,
+            vn_light_scoped: false,
             vn_group_opacity: 1.0,
             element_image_tint: Hsla::transparent_black(),
             element_image_headroom: (1.0, false),
@@ -5369,6 +5373,7 @@ impl Window {
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
         self.vn_put_light_limit(self.vn_light_base);
+        self.vn_light_scoped = false;
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -7066,10 +7071,9 @@ impl Window {
         let Some(headroom) = headroom else {
             return f(self);
         };
-        let previous = self.vn_light_limit;
-        self.vn_put_light_limit(Some(headroom));
+        let outer = self.vn_enter_light_limit(Some(headroom));
         let result = f(self);
-        self.vn_put_light_limit(previous);
+        self.vn_leave_light_limit(outer);
         result
     }
 
@@ -7078,7 +7082,7 @@ impl Window {
     /// is not a finite number bounds nothing.
     pub fn vn_set_light_base(&mut self, headroom: Option<f32>) {
         let headroom = headroom.filter(|h| h.is_finite());
-        if self.vn_light_limit == self.vn_light_base && !self.invalidator.is_painting() {
+        if !self.vn_light_scoped && !self.invalidator.is_painting() {
             self.vn_put_light_limit(headroom);
         }
         self.vn_light_base = headroom;
@@ -7090,14 +7094,21 @@ impl Window {
         [self.vn_light_limit, self.vn_light_base]
     }
 
-    /// vue-native fork: [`Window::vn_with_light_limit`] as a pair of calls; returns the limit to
-    /// put back.
-    pub(crate) fn vn_enter_light_limit(&mut self, headroom: Option<f32>) -> Option<f32> {
-        let outer = self.vn_light_limit;
+    /// vue-native fork: [`Window::vn_with_light_limit`] as a pair of calls; returns what
+    /// [`Window::vn_leave_light_limit`] puts back.
+    pub(crate) fn vn_enter_light_limit(&mut self, headroom: Option<f32>) -> (Option<f32>, bool) {
+        let outer = (self.vn_light_limit, self.vn_light_scoped);
         if headroom.is_some() {
             self.vn_put_light_limit(headroom);
+            self.vn_light_scoped = true;
         }
         outer
+    }
+
+    /// vue-native fork: the other half of [`Window::vn_enter_light_limit`].
+    pub(crate) fn vn_leave_light_limit(&mut self, (limit, scoped): (Option<f32>, bool)) {
+        self.vn_put_light_limit(limit);
+        self.vn_light_scoped = scoped;
     }
 
     /// A limit that is not a finite number bounds nothing.

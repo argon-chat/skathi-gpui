@@ -441,6 +441,18 @@ impl Interpolate for Rgba {
 
 impl Interpolate for Hsla {
     fn interpolate(from: Self, to: Self, phase: f32) -> Self {
+        // vue-native fork: a colour above SDR white carries its light in the signs and ranges of
+        // `s` and `l` (`Hsla::vn_above_white`), which arithmetic on them does not keep: -0.0 plus
+        // 0.0 is 0.0, and the colour would read as white where the shaders still decode its light.
+        if from.vn_above_white() || to.vn_above_white() {
+            let (a, b) = (Rgba::from(from), Rgba::from(to));
+            return Hsla::from(Rgba {
+                r: f32::interpolate(a.r, b.r, phase),
+                g: f32::interpolate(a.g, b.g, phase),
+                b: f32::interpolate(a.b, b.b, phase),
+                a: f32::interpolate(a.a, b.a, phase),
+            });
+        }
         let hue_delta = (to.h - from.h + 0.5).rem_euclid(1.0) - 0.5;
         Self {
             h: (from.h + hue_delta * phase).rem_euclid(1.0),
@@ -617,6 +629,30 @@ mod tests {
     use super::*;
 
     const EPSILON: f32 = 1e-4;
+
+    /// vue-native fork: a colour above SDR white is still one after interpolation, at either end
+    /// and between two of them.
+    #[test]
+    fn interpolation_keeps_a_colour_above_white() {
+        let grey = |v: f32| Rgba {
+            r: v,
+            g: v,
+            b: v,
+            a: 1.,
+        };
+        let two = Hsla::from(grey(2.)).grayscale();
+        assert!(two.vn_above_white());
+        let same = Hsla::interpolate(two, two, 0.5);
+        assert!(same.vn_above_white(), "{same:?}");
+        assert!((Rgba::from(same).r - 2.).abs() < EPSILON, "{same:?}");
+
+        let half = Hsla::interpolate(Hsla::from(grey(1.)), Hsla::from(grey(3.)), 0.5);
+        assert!(half.vn_above_white(), "{half:?}");
+        assert!((Rgba::from(half).g - 2.).abs() < EPSILON, "{half:?}");
+
+        let sdr = Hsla::interpolate(Hsla::from(grey(0.2)), Hsla::from(grey(0.6)), 0.5);
+        assert!(!sdr.vn_above_white(), "{sdr:?}");
+    }
 
     #[test]
     fn spring_targets_resolve_typed_outputs() {
