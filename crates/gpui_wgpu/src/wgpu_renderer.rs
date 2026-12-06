@@ -597,7 +597,8 @@ impl WgpuRenderer {
     }
 
     /// vue-native fork: while the output is HDR, no channel is shown brighter than `headroom`, in
-    /// units of SDR white: the display's current headroom. `None` for no bound.
+    /// units of SDR white: the display's current headroom. `None` bounds it by the headroom the
+    /// output asked for (`HdrOutput::content_headroom`).
     pub fn vn_set_live_headroom(&mut self, headroom: Option<f32>) {
         self.live_headroom = headroom;
         if let Some(core) = self.core_mut() {

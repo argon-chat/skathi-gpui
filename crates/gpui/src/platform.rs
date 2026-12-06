@@ -2516,7 +2516,8 @@ pub struct HdrOutput {
     /// macOS EDR.
     pub sdr_white: f32,
     /// The brightest value the content needs, in units of SDR white. macOS tags the layer with it
-    /// so the system raises the screen's headroom no further; Windows and wgpu ignore it.
+    /// so the system raises the screen's headroom no further; every backend holds the frame at it
+    /// while no live headroom is set ([`crate::Window::vn_set_live_headroom`]).
     pub content_headroom: f32,
 }
 

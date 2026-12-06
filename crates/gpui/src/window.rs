@@ -4847,8 +4847,8 @@ impl Window {
     }
 
     /// vue-native fork: while the window draws HDR, the display's current headroom in units of SDR
-    /// white; the renderer shows no channel brighter, whatever the scene holds. `None` for no
-    /// bound.
+    /// white; the renderer shows no channel brighter, whatever the scene holds. `None` bounds it
+    /// by the headroom the window asked for (`HdrOutput::content_headroom`).
     pub fn vn_set_live_headroom(&self, headroom: Option<f32>) {
         self.platform_window.vn_set_live_headroom(headroom)
     }
