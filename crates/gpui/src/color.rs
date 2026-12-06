@@ -742,8 +742,7 @@ impl From<Rgba> for Hsla {
         // `s = delta / (1 - |2l - 1|)`, negative once `l` > 1, which `From<Hsla>` inverts with the
         // same divisor. At `l` = 1 with a hue there is no such `s`, so `l` moves one step down,
         // to `VN_LIGHTNESS_OFF_ONE`, which `From<Hsla>` puts back. A scene colour that is not HSL
-        // would need neither the step nor this branch; a follow-up to change that is filed with
-        // this change.
+        // would need neither the step nor this branch: argon-chat/skathi#285.
         if max > 1.0 + VN_ROUNDING {
             let mut l = (max + min) / 2.0;
             if delta > 0.0 && 1.0 - (2.0 * l - 1.0).abs() == 0.0 {
