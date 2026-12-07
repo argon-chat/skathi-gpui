@@ -3,7 +3,7 @@
   "slang": "2026.12",
   "compiler": "redslangc 0.2.0",
   "kind": "builtin",
-  "preludeSha256": "5608ad28dfeb34a96b434d7a5a4b558e7c949e5356b558f7a4a3d9a843815b71",
+  "preludeSha256": "dfc4cbe41db69d06ecfa69b866ebbfbb24a6ed76698ecbce2afc60846b86c1fb",
   "effects": [
     {
       "id": 0,
