@@ -4,7 +4,7 @@
 //   struct:     PassLinear
 //   source:     shaders/pass_linear.slang+wrapper
 //   signature:  pass-linear(<length:radius>)
-//   slang:      2026.12
+//   slang:      2026.23.1+redslang.b27e18aa
 //   schema:     14
 //   src-sha256: 489e5c10e22d2ce44d9b7259fef753fa2a9c57eaa48f7cec5f43c4c1ac685818
 //   output:     premultiplied RGBA, written with blending disabled (it owns its quad)
@@ -95,7 +95,7 @@ bool IEffect_straightAlphax24defaultImpl_0()
 }
 
 
-#line 352
+#line 356
 struct SkBounds_natural_0
 {
     packed_float2 origin_0;
@@ -159,10 +159,10 @@ struct SLANG_ParameterGroup_GlobalParams_0
 };
 
 
-#line 364
+#line 362
 struct KernelContext_0
 {
-    SkEffectQuad_natural_0 device* sk_effect_quads_0;
+    const SkEffectQuad_natural_0 device* sk_effect_quads_0;
     SLANG_ParameterGroup_GlobalParams_0 constant* GlobalParams_0;
     texture2d<float, access::sample> sk_backdrop_input_0;
     sampler sk_clamp_sampler_0;
@@ -173,21 +173,14 @@ struct KernelContext_0
 };
 
 
-#line 13 "shaders/pass_linear.slang+wrapper"
-float4 PassLinear_shade_1(const PassLinear_0 thread* this_2, const EffectInput_0 thread* input_2)
-{
-    return input_2->backdrop_0;
-}
-
-
-#line 881 "sk.slang"
+#line 881
 float sk_straight_peak_0(float4 color_0)
 {
     float _S2 = max(max(color_0.x, color_0.y), color_0.z);
     float _S3 = color_0.w;
 
 #line 884
-    bool _S4 = _S3 > 0.0;
+    bool _S4 = _S3 > 0.0f;
 
 #line 884
     float _S5;
@@ -209,7 +202,7 @@ float sk_straight_peak_0(float4 color_0)
         {
 
 #line 884
-            _S5 = 1.0;
+            _S5 = 1.0f;
 
 #line 884
         }
@@ -223,7 +216,7 @@ float sk_straight_peak_0(float4 color_0)
     {
 
 #line 884
-        _S5 = 0.0;
+        _S5 = 0.0f;
 
 #line 884
     }
@@ -247,7 +240,7 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
     {
 
 #line 891
-        raw_0 = ((kernelContext_0->sk_backdrop_original_0).sample((kernelContext_0->sk_clamp_sampler_0), (i_0->uv_0), level((0.0))));
+        raw_0 = ((kernelContext_0->sk_backdrop_original_0).sample((kernelContext_0->sk_clamp_sampler_0), (i_0->uv_0), level((0.0f))));
 
 #line 891
     }
@@ -255,7 +248,7 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
     {
 
 #line 891
-        raw_0 = float4(0.0, 0.0, 0.0, 0.0);
+        raw_0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #line 891
     }
@@ -266,7 +259,7 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
     {
 
 #line 892
-        page_0 = ((kernelContext_0->sk_backdrop_page_0).sample((kernelContext_0->sk_clamp_sampler_0), (i_0->uv_0), level((0.0))));
+        page_0 = ((kernelContext_0->sk_backdrop_page_0).sample((kernelContext_0->sk_clamp_sampler_0), (i_0->uv_0), level((0.0f))));
 
 #line 892
     }
@@ -274,7 +267,7 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
     {
 
 #line 892
-        page_0 = float4(0.0, 0.0, 0.0, 0.0);
+        page_0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #line 892
     }
@@ -285,7 +278,7 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
     {
 
 #line 893
-        blurred_0 = ((kernelContext_0->sk_backdrop_input_0).sample((kernelContext_0->sk_clamp_sampler_0), (i_0->uv_0), level((0.0))));
+        blurred_0 = ((kernelContext_0->sk_backdrop_input_0).sample((kernelContext_0->sk_clamp_sampler_0), (i_0->uv_0), level((0.0f))));
 
 #line 893
     }
@@ -293,11 +286,11 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
     {
 
 #line 893
-        blurred_0 = float4(0.0, 0.0, 0.0, 0.0);
+        blurred_0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #line 893
     }
-    return max(max(max(sk_straight_peak_0(raw_0), sk_straight_peak_0(page_0)), max(sk_straight_peak_0(blurred_0), sk_straight_peak_0(i_0->content_0))), 1.0);
+    return max(max(max(sk_straight_peak_0(raw_0), sk_straight_peak_0(page_0)), max(sk_straight_peak_0(blurred_0), sk_straight_peak_0(i_0->content_0))), 1.0f);
 }
 
 
@@ -305,8 +298,8 @@ float sk_frame_headroom_0(const EffectInput_0 thread* i_0, KernelContext_0 threa
 float4 sk_clamp_extended_0(float4 color_1, float headroom_0)
 {
     float a_0 = saturate(color_1.w);
-    float _S7 = min(a_0 * max(headroom_0, 1.0), 65504.0);
-    return float4(clamp(color_1.xyz, float3(0.0, 0.0, 0.0), float3(_S7, _S7, _S7)), a_0);
+    float _S7 = min(a_0 * max(headroom_0, 1.0f), 65504.0f);
+    return float4(clamp(color_1.xyz, float3(0.0f, 0.0f, 0.0f), float3(_S7, _S7, _S7)), a_0);
 }
 
 
@@ -316,7 +309,7 @@ float4 sk_clamp_premultiplied_0(float4 color_2)
 
 #line 867
     float a_1 = saturate(color_2.w);
-    return float4(clamp(color_2.xyz, float3(0.0) , float3(a_1, a_1, a_1)), a_1);
+    return float4(clamp(color_2.xyz, float3(0.0f) , float3(a_1, a_1, a_1)), a_1);
 }
 
 
@@ -325,7 +318,7 @@ float3 sk_srgb_decode_signed_0(float3 encoded_0)
 {
     float3 m_0 = abs(encoded_0);
 
-    return float3((vec<int,3>(sign((encoded_0))))) * select(m_0 / float3(12.92000007629394531) , exp2(float3(2.40000009536743164)  * log2(max((m_0 + float3(0.05499999970197678) ) / float3(1.0549999475479126) , float3(1.00000000317107685e-30, 1.00000000317107685e-30, 1.00000000317107685e-30)))), m_0 > (float3(0.04044999927282333) ));
+    return float3((vec<int,3>(sign((encoded_0))))) * select(m_0 / float3(12.920000076293945f) , exp2(float3(2.4000000953674316f)  * log2(max((m_0 + float3(0.054999999701976776f) ) / float3(1.0549999475479126f) , float3(1.00000000317107685e-30f, 1.00000000317107685e-30f, 1.00000000317107685e-30f)))), m_0 > (float3(0.040449999272823334f) ));
 }
 
 
@@ -336,7 +329,7 @@ float4 sk_frame_to_linear_0(float4 frame_0)
 
 #line 918
     float a_2 = saturate(_S8);
-    bool _S9 = a_2 > 0.0;
+    bool _S9 = a_2 > 0.0f;
 
 #line 919
     float safe_0;
@@ -354,7 +347,7 @@ float4 sk_frame_to_linear_0(float4 frame_0)
     {
 
 #line 919
-        safe_0 = 1.0;
+        safe_0 = 1.0f;
 
 #line 919
     }
@@ -366,7 +359,7 @@ float4 sk_frame_to_linear_0(float4 frame_0)
 #line 920
     float3 _S11 = float3(a_2) ;
 
-    float3 high_0 = float3(sk_srgb_decode_signed_0(float3(a_2, a_2, a_2)).x)  + (sk_srgb_decode_signed_0(_S10 / float3(safe_0) ) - float3(1.0) ) * _S11;
+    float3 high_0 = float3(sk_srgb_decode_signed_0(float3(a_2, a_2, a_2)).x)  + (sk_srgb_decode_signed_0(_S10 / float3(safe_0) ) - float3(1.0f) ) * _S11;
 
 #line 922
     float3 light_0;
@@ -395,7 +388,7 @@ float3 sk_srgb_encode_signed_0(float3 light_1)
 {
     float3 m_1 = abs(light_1);
 
-    return float3((vec<int,3>(sign((light_1))))) * select(float3(12.92000007629394531)  * m_1, float3(1.0549999475479126)  * exp2(log2(max(m_1, float3(1.00000000317107685e-30, 1.00000000317107685e-30, 1.00000000317107685e-30))) / float3(2.40000009536743164) ) - float3(0.05499999970197678) , m_1 > (float3(0.00313080009073019) ));
+    return float3((vec<int,3>(sign((light_1))))) * select(float3(12.920000076293945f)  * m_1, float3(1.0549999475479126f)  * exp2(log2(max(m_1, float3(1.00000000317107685e-30f, 1.00000000317107685e-30f, 1.00000000317107685e-30f))) / float3(2.4000000953674316f) ) - float3(0.054999999701976776f) , m_1 > (float3(0.0031308000907301903f) ));
 }
 
 
@@ -406,7 +399,7 @@ float4 sk_linear_to_frame_0(float4 light_2)
 
 #line 931
     float a_3 = saturate(_S12);
-    bool _S13 = a_3 > 0.0;
+    bool _S13 = a_3 > 0.0f;
 
 #line 932
     float safe_1;
@@ -424,7 +417,7 @@ float4 sk_linear_to_frame_0(float4 light_2)
     {
 
 #line 932
-        safe_1 = 1.0;
+        safe_1 = 1.0f;
 
 #line 932
     }
@@ -436,7 +429,7 @@ float4 sk_linear_to_frame_0(float4 light_2)
 
 #line 934
     float3 _S15 = float3(sk_srgb_decode_signed_0(float3(a_3, a_3, a_3)).x) ;
-    float3 high_1 = float3(a_3)  * sk_srgb_encode_signed_0((_S14 - _S15) / float3(safe_1)  + float3(1.0) );
+    float3 high_1 = float3(a_3)  * sk_srgb_encode_signed_0((_S14 - _S15) / float3(safe_1)  + float3(1.0f) );
 
 #line 935
     float3 frame_1;
@@ -473,7 +466,7 @@ float4 sk_finish_0(const PassLinear_0 thread* material_0, const EffectInput_0 th
     }
 
 #line 1031
-    float4 _S17 = PassLinear_shade_1(material_0, i_1);
+    float4 _S17 = PassLinear_shade_0(material_0, i_1);
 
 #line 1031
     float4 shaded_0;
@@ -543,7 +536,7 @@ float4 sk_finish_0(const PassLinear_0 thread* material_0, const EffectInput_0 th
     {
 
 #line 1039
-        headroom_1 = 65504.0;
+        headroom_1 = 65504.0f;
 
 #line 1039
     }
@@ -566,7 +559,7 @@ float4 sk_finish_0(const PassLinear_0 thread* material_0, const EffectInput_0 th
         {
 
 #line 1039
-            headroom_1 = 1.0;
+            headroom_1 = 1.0f;
 
 #line 1039
         }
@@ -612,7 +605,7 @@ float4 sk_finish_0(const PassLinear_0 thread* material_0, const EffectInput_0 th
     }
 
 
-    float coverage_1 = saturate(0.5 - (i_1->sd_0 - i_1->bleed_0)) * saturate(i_1->opacity_0) * i_1->clip_0;
+    float coverage_1 = saturate(0.5f - (i_1->sd_0 - i_1->bleed_0)) * saturate(i_1->opacity_0) * i_1->clip_0;
 
 #line 1043
     float4 result_0;
@@ -620,7 +613,7 @@ float4 sk_finish_0(const PassLinear_0 thread* material_0, const EffectInput_0 th
 #line 1048
     if(i_1->hasBackdrop_0)
     {
-        float4 page_1 = ((kernelContext_1->sk_backdrop_page_0).sample((kernelContext_1->sk_clamp_sampler_0), (i_1->uv_0), level((0.0))));
+        float4 page_1 = ((kernelContext_1->sk_backdrop_page_0).sample((kernelContext_1->sk_clamp_sampler_0), (i_1->uv_0), level((0.0f))));
 
 
 
@@ -628,7 +621,7 @@ float4 sk_finish_0(const PassLinear_0 thread* material_0, const EffectInput_0 th
         {
 
 #line 1054
-            shaded_0 = sk_linear_to_frame_0(mix(sk_frame_to_linear_0(page_1), shaded_0, float4(coverage_1) )) * float4(1.0000152587890625, 1.0000152587890625, 1.0000152587890625, 1.0);
+            shaded_0 = sk_linear_to_frame_0(mix(sk_frame_to_linear_0(page_1), shaded_0, float4(coverage_1) )) * float4(1.0000152587890625f, 1.0000152587890625f, 1.0000152587890625f, 1.0f);
 
 #line 1054
         }
@@ -683,7 +676,7 @@ float sk_pick_corner_radius_0(float2 center_to_point_0, const SkCorners_0 thread
 {
 
 #line 740
-    bool _S22 = (center_to_point_0.x) < 0.0;
+    bool _S22 = (center_to_point_0.x) < 0.0f;
 
 #line 740
     float top_0;
@@ -724,7 +717,7 @@ float sk_pick_corner_radius_0(float2 center_to_point_0, const SkCorners_0 thread
 
 #line 741
     }
-    if((center_to_point_0.y) < 0.0)
+    if((center_to_point_0.y) < 0.0f)
     {
     }
     else
@@ -743,36 +736,18 @@ float sk_pick_corner_radius_0(float2 center_to_point_0, const SkCorners_0 thread
 
 float sk_quad_sdf_0(float2 point_0, const SkBounds_natural_0 thread* bounds_1, const SkCorners_0 thread* radii_1)
 {
-    float2 half_size_0 = float2(bounds_1->size_1)  / float2(2.0) ;
+    float2 half_size_0 = float2(bounds_1->size_1)  / float2(2.0f) ;
     float2 center_to_point_1 = point_0 - (float2(bounds_1->origin_0)  + half_size_0);
 
 #line 749
     float _S23 = sk_pick_corner_radius_0(center_to_point_1, radii_1);
 
     float2 corner_center_to_point_0 = abs(center_to_point_1) - half_size_0 + float2(_S23) ;
-    if(_S23 == 0.0)
+    if(_S23 == 0.0f)
     {
         return max(corner_center_to_point_0.x, corner_center_to_point_0.y);
     }
-    return length(max(float2(0.0, 0.0), corner_center_to_point_0)) + min(0.0, max(corner_center_to_point_0.x, corner_center_to_point_0.y)) - _S23;
-}
-
-
-#line 746
-float sk_quad_sdf_1(float2 point_1, const SkBounds_natural_0 thread* bounds_2, const SkCorners_0 thread* radii_2)
-{
-    float2 half_size_1 = float2(bounds_2->size_1)  / float2(2.0) ;
-    float2 center_to_point_2 = point_1 - (float2(bounds_2->origin_0)  + half_size_1);
-
-#line 749
-    float _S24 = sk_pick_corner_radius_0(center_to_point_2, radii_2);
-
-    float2 corner_center_to_point_1 = abs(center_to_point_2) - half_size_1 + float2(_S24) ;
-    if(_S24 == 0.0)
-    {
-        return max(corner_center_to_point_1.x, corner_center_to_point_1.y);
-    }
-    return length(max(float2(0.0, 0.0), corner_center_to_point_1)) + min(0.0, max(corner_center_to_point_1.x, corner_center_to_point_1.y)) - _S24;
+    return length(max(float2(0.0f, 0.0f), corner_center_to_point_0)) + min(0.0f, max(corner_center_to_point_0.x, corner_center_to_point_0.y)) - _S23;
 }
 
 
@@ -785,33 +760,33 @@ struct SkBounds_0
 
 
 #line 746
-float sk_quad_sdf_2(float2 point_2, const SkBounds_0 thread* bounds_3, const SkCorners_0 thread* radii_3)
+float sk_quad_sdf_1(float2 point_1, const SkBounds_0 thread* bounds_2, const SkCorners_0 thread* radii_2)
 {
-    float2 half_size_2 = bounds_3->size_1 / float2(2.0) ;
-    float2 center_to_point_3 = point_2 - (bounds_3->origin_0 + half_size_2);
+    float2 half_size_1 = bounds_2->size_1 / float2(2.0f) ;
+    float2 center_to_point_2 = point_1 - (bounds_2->origin_0 + half_size_1);
 
 #line 749
-    float _S25 = sk_pick_corner_radius_0(center_to_point_3, radii_3);
+    float _S24 = sk_pick_corner_radius_0(center_to_point_2, radii_2);
 
-    float2 corner_center_to_point_2 = abs(center_to_point_3) - half_size_2 + float2(_S25) ;
-    if(_S25 == 0.0)
+    float2 corner_center_to_point_1 = abs(center_to_point_2) - half_size_1 + float2(_S24) ;
+    if(_S24 == 0.0f)
     {
-        return max(corner_center_to_point_2.x, corner_center_to_point_2.y);
+        return max(corner_center_to_point_1.x, corner_center_to_point_1.y);
     }
-    return length(max(float2(0.0, 0.0), corner_center_to_point_2)) + min(0.0, max(corner_center_to_point_2.x, corner_center_to_point_2.y)) - _S25;
+    return length(max(float2(0.0f, 0.0f), corner_center_to_point_1)) + min(0.0f, max(corner_center_to_point_1.x, corner_center_to_point_1.y)) - _S24;
 }
 
 
 
-uint sk_pick_corner_shape_0(float2 center_to_point_4, const SkCornerShapes_0 thread* shapes_0)
+uint sk_pick_corner_shape_0(float2 center_to_point_3, const SkCornerShapes_0 thread* shapes_0)
 {
-    bool _S26 = (center_to_point_4.x) < 0.0;
+    bool _S25 = (center_to_point_3.x) < 0.0f;
 
 #line 763
     uint top_1;
 
 #line 763
-    if(_S26)
+    if(_S25)
     {
 
 #line 763
@@ -830,7 +805,7 @@ uint sk_pick_corner_shape_0(float2 center_to_point_4, const SkCornerShapes_0 thr
 
 #line 763
     uint bottom_1;
-    if(_S26)
+    if(_S25)
     {
 
 #line 764
@@ -846,7 +821,7 @@ uint sk_pick_corner_shape_0(float2 center_to_point_4, const SkCornerShapes_0 thr
 
 #line 764
     }
-    if((center_to_point_4.y) < 0.0)
+    if((center_to_point_3.y) < 0.0f)
     {
     }
     else
@@ -866,13 +841,13 @@ float sk_shape_pow_0(float x_0, float e_0)
 {
 
 #line 768
-    float _S27;
+    float _S26;
 
-    if(x_0 <= 0.0)
+    if(x_0 <= 0.0f)
     {
 
 #line 770
-        _S27 = 0.0;
+        _S26 = 0.0f;
 
 #line 770
     }
@@ -880,13 +855,13 @@ float sk_shape_pow_0(float x_0, float e_0)
     {
 
 #line 770
-        _S27 = exp2(e_0 * log2(x_0));
+        _S26 = exp2(e_0 * log2(x_0));
 
 #line 770
     }
 
 #line 770
-    return _S27;
+    return _S26;
 }
 
 
@@ -897,12 +872,12 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     uint code_0 = word_0 & 4095U;
 
 #line 778
-    bool _S28;
+    bool _S27;
     if(code_0 == 0U)
     {
 
 #line 779
-        _S28 = true;
+        _S27 = true;
 
 #line 779
     }
@@ -910,54 +885,54 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     {
 
 #line 779
-        _S28 = code_0 == 4095U;
+        _S27 = code_0 == 4095U;
 
 #line 779
     }
 
 #line 779
-    if(_S28)
+    if(_S27)
     {
 
 #line 779
-        _S28 = true;
+        _S27 = true;
 
 #line 779
-    }
-    else
-    {
-
-#line 779
-        _S28 = r_0 <= 0.0;
-
-#line 779
-    }
-
-#line 779
-    if(_S28)
-    {
-        return -3.00000000549775576e+38;
-    }
-    float h_0 = float(code_0 - 1U) / 4094.0;
-    bool convex_0 = h_0 >= 0.5;
-    float2 a_4 = float2(r_0, 0.0);
-    float2 b_0 = float2(0.0, r_0);
-    float _S29 = inset_0.x;
-
-#line 787
-    if(_S29 > 0.0)
-    {
-
-#line 787
-        _S28 = true;
-
-#line 787
     }
     else
     {
 
+#line 779
+        _S27 = r_0 <= 0.0f;
+
+#line 779
+    }
+
+#line 779
+    if(_S27)
+    {
+        return -3.00000000549775576e+38f;
+    }
+    float h_0 = float(code_0 - 1U) / 4094.0f;
+    bool convex_0 = h_0 >= 0.5f;
+    float2 a_4 = float2(r_0, 0.0f);
+    float2 b_0 = float2(0.0f, r_0);
+    float _S28 = inset_0.x;
+
 #line 787
-        _S28 = (inset_0.y) > 0.0;
+    if(_S28 > 0.0f)
+    {
+
+#line 787
+        _S27 = true;
+
+#line 787
+    }
+    else
+    {
+
+#line 787
+        _S27 = (inset_0.y) > 0.0f;
 
 #line 787
     }
@@ -972,18 +947,18 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     float2 b_1;
 
 #line 787
-    if(_S28)
+    if(_S27)
     {
-        float cp_0 = saturate(2.41421365737915039 * h_0 - 0.70710676908493042);
-        float _S30 = inset_0.y;
+        float cp_0 = saturate(2.4142136573791504f * h_0 - 0.70710676908493042f);
+        float _S29 = inset_0.y;
 
 #line 790
-        float d_0 = clamp(_S29 - _S30, - r_0, r_0);
-        if(h_0 <= 0.5)
+        float d_0 = clamp(_S28 - _S29, - r_0, r_0);
+        if(h_0 <= 0.5f)
         {
 
 #line 791
-            _S28 = (abs(d_0)) >= r_0;
+            _S27 = (abs(d_0)) >= r_0;
 
 #line 791
         }
@@ -991,26 +966,26 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
         {
 
 #line 791
-            _S28 = false;
+            _S27 = false;
 
 #line 791
         }
 
 #line 791
-        if(_S28)
+        if(_S27)
         {
-            return -3.00000000549775576e+38;
+            return -3.00000000549775576e+38f;
         }
 
-        if(d_0 != 0.0)
+        if(d_0 != 0.0f)
         {
-            float s_0 = sqrt(2.0 * r_0 * r_0 - d_0 * d_0);
-            float bevel_0 = (s_0 - d_0) / (2.0 * s_0);
+            float s_0 = sqrt(2.0f * r_0 * r_0 - d_0 * d_0);
+            float bevel_0 = (s_0 - d_0) / (2.0f * s_0);
             if(convex_0)
             {
 
 #line 800
-                start_0 = 1.0 - (1.0 - bevel_0) * 2.0 * (1.0 - cp_0);
+                start_0 = 1.0f - (1.0f - bevel_0) * 2.0f * (1.0f - cp_0);
 
 #line 800
             }
@@ -1018,7 +993,7 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
             {
 
 #line 800
-                start_0 = bevel_0 * 2.0 * cp_0;
+                start_0 = bevel_0 * 2.0f * cp_0;
 
 #line 800
             }
@@ -1035,15 +1010,15 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
         }
 
 #line 802
-        float end_0 = 2.0 * cp_0 - start_0;
+        float end_0 = 2.0f * cp_0 - start_0;
 
-        float2 _S31 = b_0 + normalize(float2(end_0, 1.0 - end_0)) * float2(_S29) ;
-
-#line 804
-        a_5 = a_4 + normalize(float2(1.0 - start_0, start_0)) * float2(_S30) ;
+        float2 _S30 = b_0 + normalize(float2(end_0, 1.0f - end_0)) * float2(_S28) ;
 
 #line 804
-        b_1 = _S31;
+        a_5 = a_4 + normalize(float2(1.0f - start_0, start_0)) * float2(_S29) ;
+
+#line 804
+        b_1 = _S30;
 
 #line 787
     }
@@ -1060,30 +1035,30 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     }
 
 #line 806
-    float _S32 = a_5.x;
+    float _S31 = a_5.x;
 
 #line 806
-    float _S33 = b_1.x;
+    float _S32 = b_1.x;
 
 #line 806
-    float _S34 = _S32 - _S33;
+    float _S33 = _S31 - _S32;
 
 #line 806
-    float _S35 = b_1.y;
+    float _S34 = b_1.y;
 
 #line 806
-    float _S36 = a_5.y;
+    float _S35 = a_5.y;
 
 #line 806
-    float _S37 = _S35 - _S36;
+    float _S36 = _S34 - _S35;
 
 #line 806
-    float2 axes_0 = float2(_S34, _S37);
-    if(_S34 <= 0.0)
+    float2 axes_0 = float2(_S33, _S36);
+    if(_S33 <= 0.0f)
     {
 
 #line 807
-        _S28 = true;
+        _S27 = true;
 
 #line 807
     }
@@ -1091,15 +1066,15 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     {
 
 #line 807
-        _S28 = _S37 <= 0.0;
+        _S27 = _S36 <= 0.0f;
 
 #line 807
     }
 
 #line 807
-    if(_S28)
+    if(_S27)
     {
-        return -3.00000000549775576e+38;
+        return -3.00000000549775576e+38f;
     }
     if(convex_0)
     {
@@ -1113,18 +1088,18 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     {
 
 #line 811
-        start_0 = 1.0 - h_0;
+        start_0 = 1.0f - h_0;
 
 #line 811
     }
 
 #line 811
-    float n_0 = -0.69314718246459961 / min(log(start_0), -0.00009999999747379);
+    float n_0 = -0.69314718246459961f / min(log(start_0), -9.9999997473787516e-05f);
     if(convex_0)
     {
 
 #line 812
-        a_5 = (float2(_S32, _S35) - q_0) / axes_0;
+        a_5 = (float2(_S31, _S34) - q_0) / axes_0;
 
 #line 812
     }
@@ -1132,23 +1107,23 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     {
 
 #line 812
-        a_5 = (q_0 - float2(_S33, _S36)) / axes_0;
+        a_5 = (q_0 - float2(_S32, _S35)) / axes_0;
 
 #line 812
     }
 
 #line 812
-    float2 uv_1 = max(a_5, float2(0.0, 0.0));
-    float _S38 = uv_1.x;
+    float2 _S37 = max(a_5, float2(0.0f, 0.0f));
+    float _S38 = _S37.x;
 
 #line 813
-    float _S39 = uv_1.y;
+    float _S39 = _S37.y;
 
 #line 813
     float _S40 = max(_S38, _S39);
-    if(_S40 <= 0.0)
+    if(_S40 <= 0.0f)
     {
-        float _S41 = min(_S34, _S37);
+        float _S41 = min(_S33, _S36);
         if(convex_0)
         {
 
@@ -1169,16 +1144,16 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
 #line 817
         return start_0;
     }
-    float l_0 = _S40 * sk_shape_pow_0(sk_shape_pow_0(_S38 / _S40, n_0) + sk_shape_pow_0(_S39 / _S40, n_0), 1.0 / n_0);
+    float l_0 = _S40 * sk_shape_pow_0(sk_shape_pow_0(_S38 / _S40, n_0) + sk_shape_pow_0(_S39 / _S40, n_0), 1.0f / n_0);
 
 #line 819
     float2 slope_0;
 
-    if(n_0 > 1.00010001659393311)
+    if(n_0 > 1.0001000165939331f)
     {
 
 #line 821
-        float _S42 = n_0 - 1.0;
+        float _S42 = n_0 - 1.0f;
 
 #line 821
         slope_0 = float2(sk_shape_pow_0(_S38 / l_0, _S42), sk_shape_pow_0(_S39 / l_0, _S42));
@@ -1189,12 +1164,12 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
     {
 
 #line 821
-        slope_0 = float2(1.0, 1.0);
+        slope_0 = float2(1.0f, 1.0f);
 
 #line 821
     }
 
-    float distance_0 = (l_0 - 1.0) / max(length(slope_0 / axes_0), 9.99999997475242708e-07);
+    float distance_0 = (l_0 - 1.0f) / max(length(slope_0 / axes_0), 9.99999997475242708e-07f);
     if(convex_0)
     {
 
@@ -1217,80 +1192,80 @@ float sk_shaped_corner_piece_0(float2 q_0, float r_0, uint word_0, float2 inset_
 }
 
 
-float sk_shaped_quad_sdf_0(float2 point_3, const SkBounds_natural_0 thread* bounds_4, const SkCorners_0 thread* radii_4, const SkCornerShapes_0 thread* shapes_1)
+float sk_shaped_quad_sdf_0(float2 point_2, const SkBounds_natural_0 thread* bounds_3, const SkCorners_0 thread* radii_3, const SkCornerShapes_0 thread* shapes_1)
 {
-    float2 half_size_3 = float2(bounds_4->size_1)  / float2(2.0) ;
-    float2 center_to_point_5 = point_3 - (float2(bounds_4->origin_0)  + half_size_3);
+    float2 half_size_2 = float2(bounds_3->size_1)  / float2(2.0f) ;
+    float2 center_to_point_4 = point_2 - (float2(bounds_3->origin_0)  + half_size_2);
 
 #line 831
-    uint _S43 = sk_pick_corner_shape_0(center_to_point_5, shapes_1);
+    uint _S43 = sk_pick_corner_shape_0(center_to_point_4, shapes_1);
 
     if((_S43 & 4095U) == 0U)
     {
 
 #line 833
-        float _S44 = sk_quad_sdf_1(point_3, bounds_4, radii_4);
+        float _S44 = sk_quad_sdf_0(point_2, bounds_3, radii_3);
 
         return _S44;
     }
 
 #line 835
-    float _S45 = sk_pick_corner_radius_0(center_to_point_5, radii_4);
+    float _S45 = sk_pick_corner_radius_0(center_to_point_4, radii_3);
 
 
-    float2 corner_to_point_0 = abs(center_to_point_5) - half_size_3;
-    float2 inset_1 = float2(float((_S43 >> 12U) & 1023U), float(_S43 >> 22U)) * float2(0.25) ;
+    float2 corner_to_point_0 = abs(center_to_point_4) - half_size_2;
+    float2 inset_1 = float2(float((_S43 >> 12U) & 1023U), float(_S43 >> 22U)) * float2(0.25f) ;
     return max(max(corner_to_point_0.x, corner_to_point_0.y), sk_shaped_corner_piece_0(inset_1 - corner_to_point_0, _S45, _S43, inset_1));
 }
 
 
 #line 828
-float sk_shaped_quad_sdf_1(float2 point_4, const SkBounds_0 thread* bounds_5, const SkCorners_0 thread* radii_5, const SkCornerShapes_0 thread* shapes_2)
+float sk_shaped_quad_sdf_1(float2 point_3, const SkBounds_0 thread* bounds_4, const SkCorners_0 thread* radii_4, const SkCornerShapes_0 thread* shapes_2)
 {
-    float2 half_size_4 = bounds_5->size_1 / float2(2.0) ;
-    float2 center_to_point_6 = point_4 - (bounds_5->origin_0 + half_size_4);
+    float2 half_size_3 = bounds_4->size_1 / float2(2.0f) ;
+    float2 center_to_point_5 = point_3 - (bounds_4->origin_0 + half_size_3);
 
 #line 831
-    uint _S46 = sk_pick_corner_shape_0(center_to_point_6, shapes_2);
+    uint _S46 = sk_pick_corner_shape_0(center_to_point_5, shapes_2);
 
     if((_S46 & 4095U) == 0U)
     {
 
 #line 833
-        float _S47 = sk_quad_sdf_2(point_4, bounds_5, radii_5);
+        float _S47 = sk_quad_sdf_1(point_3, bounds_4, radii_4);
 
         return _S47;
     }
 
 #line 835
-    float _S48 = sk_pick_corner_radius_0(center_to_point_6, radii_5);
+    float _S48 = sk_pick_corner_radius_0(center_to_point_5, radii_4);
 
 
-    float2 corner_to_point_1 = abs(center_to_point_6) - half_size_4;
-    float2 inset_2 = float2(float((_S46 >> 12U) & 1023U), float(_S46 >> 22U)) * float2(0.25) ;
+    float2 corner_to_point_1 = abs(center_to_point_5) - half_size_3;
+    float2 inset_2 = float2(float((_S46 >> 12U) & 1023U), float(_S46 >> 22U)) * float2(0.25f) ;
     return max(max(corner_to_point_1.x, corner_to_point_1.y), sk_shaped_corner_piece_0(inset_2 - corner_to_point_1, _S48, _S46, inset_2));
 }
 
 
 #line 500
-float2 EffectInput_backdropUv_0(const EffectInput_0 thread* this_3, float2 uv_2, KernelContext_0 thread* kernelContext_2)
+float2 EffectInput_backdropUv_0(const EffectInput_0 thread* this_2, float2 uv_1, KernelContext_0 thread* kernelContext_2)
 {
 
 #line 500
     float2 at_0;
 
 
-    if(this_3->backdropBounded_0)
+    if(this_2->backdropBounded_0)
     {
 
 #line 503
-        float2 _S49 = float2((kernelContext_2->sk_effect_quads_0+this_3->quad_0)->bounds_0.origin_0) ;
+        float2 _S49 = float2((kernelContext_2->sk_effect_quads_0+this_2->quad_0)->bounds_0.origin_0) ;
 
 #line 503
-        float2 _S50 = float2((kernelContext_2->sk_effect_quads_0+this_3->quad_0)->backdrop_reach_0) ;
+        float2 _S50 = float2((kernelContext_2->sk_effect_quads_0+this_2->quad_0)->backdrop_reach_0) ;
 
 #line 503
-        at_0 = clamp(uv_2, (_S49 - _S50) / kernelContext_2->GlobalParams_0->sk_viewport_size_0, (_S49 + float2((kernelContext_2->sk_effect_quads_0+this_3->quad_0)->bounds_0.size_1)  + _S50) / kernelContext_2->GlobalParams_0->sk_viewport_size_0);
+        at_0 = clamp(uv_1, (_S49 - _S50) / kernelContext_2->GlobalParams_0->sk_viewport_size_0, (_S49 + float2((kernelContext_2->sk_effect_quads_0+this_2->quad_0)->bounds_0.size_1)  + _S50) / kernelContext_2->GlobalParams_0->sk_viewport_size_0);
 
 #line 503
     }
@@ -1298,7 +1273,7 @@ float2 EffectInput_backdropUv_0(const EffectInput_0 thread* this_3, float2 uv_2,
     {
 
 #line 503
-        at_0 = uv_2;
+        at_0 = uv_1;
 
 #line 503
     }
@@ -1309,21 +1284,21 @@ float2 EffectInput_backdropUv_0(const EffectInput_0 thread* this_3, float2 uv_2,
 
 
 
-float4 EffectInput_backdropAt_0(const EffectInput_0 thread* this_4, float2 uv_3, KernelContext_0 thread* kernelContext_3)
+float4 EffectInput_backdropAt_0(const EffectInput_0 thread* this_3, float2 uv_2, KernelContext_0 thread* kernelContext_3)
 {
 
 #line 515
     float4 texel_0;
 
 
-    if(this_4->hasBackdrop_0)
+    if(this_3->hasBackdrop_0)
     {
 
 #line 518
-        float2 _S51 = EffectInput_backdropUv_0(this_4, uv_3, kernelContext_3);
+        float2 _S51 = EffectInput_backdropUv_0(this_3, uv_2, kernelContext_3);
 
 #line 518
-        texel_0 = ((kernelContext_3->sk_backdrop_input_0).sample((kernelContext_3->sk_clamp_sampler_0), (_S51), level((0.0))));
+        texel_0 = ((kernelContext_3->sk_backdrop_input_0).sample((kernelContext_3->sk_clamp_sampler_0), (_S51), level((0.0f))));
 
 #line 518
     }
@@ -1331,7 +1306,7 @@ float4 EffectInput_backdropAt_0(const EffectInput_0 thread* this_4, float2 uv_3,
     {
 
 #line 518
-        texel_0 = float4(0.0, 0.0, 0.0, 0.0);
+        texel_0 = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #line 518
     }
@@ -1339,11 +1314,11 @@ float4 EffectInput_backdropAt_0(const EffectInput_0 thread* this_4, float2 uv_3,
 #line 518
     bool _S52;
 
-    if(this_4->backdropLinear_0)
+    if(this_3->backdropLinear_0)
     {
 
 #line 520
-        _S52 = !this_4->backdropLinearBlur_0;
+        _S52 = !this_3->backdropLinearBlur_0;
 
 #line 520
     }
@@ -1372,18 +1347,18 @@ float4 EffectInput_backdropAt_0(const EffectInput_0 thread* this_4, float2 uv_3,
 
 
 #line 574
-float4 EffectInput_contentAt_0(const EffectInput_0 thread* this_5, float2 uv_4, KernelContext_0 thread* kernelContext_4)
+float4 EffectInput_contentAt_0(const EffectInput_0 thread* this_4, float2 uv_3, KernelContext_0 thread* kernelContext_4)
 {
 
 #line 574
     float4 _S53;
 
 
-    if(this_5->hasContent_0)
+    if(this_4->hasContent_0)
     {
 
 #line 577
-        _S53 = ((kernelContext_4->sk_content_0).sample((kernelContext_4->sk_clamp_sampler_0), (uv_4), level((0.0))));
+        _S53 = ((kernelContext_4->sk_content_0).sample((kernelContext_4->sk_clamp_sampler_0), (uv_3), level((0.0f))));
 
 #line 577
     }
@@ -1391,7 +1366,7 @@ float4 EffectInput_contentAt_0(const EffectInput_0 thread* this_5, float2 uv_4, 
     {
 
 #line 577
-        _S53 = float4(0.0, 0.0, 0.0, 0.0);
+        _S53 = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #line 577
     }
@@ -1402,29 +1377,29 @@ float4 EffectInput_contentAt_0(const EffectInput_0 thread* this_5, float2 uv_4, 
 
 
 #line 614
-float2 EffectInput_historySize_0(const EffectInput_0 thread* this_6, KernelContext_0 thread* kernelContext_5)
+float2 EffectInput_historySize_0(const EffectInput_0 thread* this_5, KernelContext_0 thread* kernelContext_5)
 {
-    return max(round(float2((kernelContext_5->sk_effect_quads_0+this_6->quad_0)->bounds_0.size_1) ), float2(1.0, 1.0));
+    return max(round(float2((kernelContext_5->sk_effect_quads_0+this_5->quad_0)->bounds_0.size_1) ), float2(1.0f, 1.0f));
 }
 
 
 #line 599
-float4 EffectInput_historyAtPx_0(const EffectInput_0 thread* this_7, float2 px_1, KernelContext_0 thread* kernelContext_6)
+float4 EffectInput_historyAtPx_0(const EffectInput_0 thread* this_6, float2 px_1, KernelContext_0 thread* kernelContext_6)
 {
 
 #line 599
-    float2 _S54 = EffectInput_historySize_0(this_7, kernelContext_6);
+    float2 _S54 = EffectInput_historySize_0(this_6, kernelContext_6);
 
 #line 599
     float4 _S55;
 
 
 
-    if(this_7->hasHistory_0)
+    if(this_6->hasHistory_0)
     {
 
 #line 603
-        _S55 = ((kernelContext_6->sk_history_0).sample((kernelContext_6->sk_clamp_sampler_0), ((px_1 + float2(this_7->bleed_0) ) / _S54), level((0.0))));
+        _S55 = ((kernelContext_6->sk_history_0).sample((kernelContext_6->sk_clamp_sampler_0), ((px_1 + float2(this_6->bleed_0) ) / _S54), level((0.0f))));
 
 #line 603
     }
@@ -1432,7 +1407,7 @@ float4 EffectInput_historyAtPx_0(const EffectInput_0 thread* this_7, float2 px_1
     {
 
 #line 603
-        _S55 = float4(0.0, 0.0, 0.0, 0.0);
+        _S55 = float4(0.0f, 0.0f, 0.0f, 0.0f);
 
 #line 603
     }
@@ -1443,17 +1418,17 @@ float4 EffectInput_historyAtPx_0(const EffectInput_0 thread* this_7, float2 px_1
 
 
 #line 848
-float sk_content_mask_coverage_0(float2 position_0, const SkBounds_natural_0 thread* mask_0, const SkCorners_0 thread* radii_6, const SkCornerShapes_0 thread* shapes_3)
+float sk_content_mask_coverage_0(float2 position_0, const SkBounds_natural_0 thread* mask_0, const SkCorners_0 thread* radii_5, const SkCornerShapes_0 thread* shapes_3)
 {
 
 #line 848
     bool _S56;
 
-    if((radii_6->top_left_0) == 0.0)
+    if((radii_5->top_left_0) == 0.0f)
     {
 
 #line 850
-        _S56 = (radii_6->top_right_0) == 0.0;
+        _S56 = (radii_5->top_right_0) == 0.0f;
 
 #line 850
     }
@@ -1471,7 +1446,7 @@ float sk_content_mask_coverage_0(float2 position_0, const SkBounds_natural_0 thr
     {
 
 #line 850
-        _S56 = (radii_6->bottom_right_0) == 0.0;
+        _S56 = (radii_5->bottom_right_0) == 0.0f;
 
 #line 850
     }
@@ -1487,7 +1462,7 @@ float sk_content_mask_coverage_0(float2 position_0, const SkBounds_natural_0 thr
     {
 
 #line 851
-        _S56 = (radii_6->bottom_left_0) == 0.0;
+        _S56 = (radii_5->bottom_left_0) == 0.0f;
 
 #line 851
     }
@@ -1504,13 +1479,13 @@ float sk_content_mask_coverage_0(float2 position_0, const SkBounds_natural_0 thr
     if(_S56)
     {
 
-        return 1.0;
+        return 1.0f;
     }
 
 #line 853
-    float _S57 = sk_shaped_quad_sdf_0(position_0, mask_0, radii_6, shapes_3);
+    float _S57 = sk_shaped_quad_sdf_0(position_0, mask_0, radii_5, shapes_3);
 
-    return saturate(0.5 - _S57);
+    return saturate(0.5f - _S57);
 }
 
 
@@ -1519,7 +1494,7 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
 {
 
 #line 943
-    SkEffectQuad_natural_0 device* _S58 = kernelContext_7->sk_effect_quads_0+id_0;
+    const SkEffectQuad_natural_0 device* _S58 = kernelContext_7->sk_effect_quads_0+id_0;
 
 #line 943
     uint _S59 = _S58->flags_0;
@@ -1549,19 +1524,19 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     }
 
 
-    float2 uv_5 = position_1 / kernelContext_7->GlobalParams_0->sk_viewport_size_0;
+    float2 uv_4 = position_1 / kernelContext_7->GlobalParams_0->sk_viewport_size_0;
 
 #line 952
-    SkCorners_0 _S60 = _S58->corner_radii_0;
+    thread SkBounds_natural_0 _S60 = _S58->bounds_0;
 
 #line 952
-    thread SkBounds_natural_0 _S61 = _S58->bounds_0;
+    SkCorners_0 _S61 = _S58->corner_radii_0;
 
 #line 952
     thread SkCorners_0 _S62 = _S58->corner_radii_0;
 
 #line 952
-    float _S63 = sk_quad_sdf_0(position_1, &_S61, &_S62);
+    float _S63 = sk_quad_sdf_0(position_1, &_S60, &_S62);
 
 #line 952
     float _S64 = _S58->bleed_1;
@@ -1569,8 +1544,8 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
 #line 960
     float _S65 = _S63 + _S58->bleed_1;
 
-    float2 element_origin_0 = float2((&_S61)->origin_0)  + float2(_S58->bleed_1) ;
-    float2 element_size_0 = max(float2((&_S61)->size_1)  - float2((2.0 * _S58->bleed_1)) , float2(1.0, 1.0));
+    float2 element_origin_0 = float2((&_S60)->origin_0)  + float2(_S58->bleed_1) ;
+    float2 _S66 = max(float2((&_S60)->size_1)  - float2((2.0f * _S58->bleed_1)) , float2(1.0f, 1.0f));
 
 #line 963
     SkCornerShapes_0 shapes_4 = _S58->corner_shapes_0;
@@ -1584,27 +1559,27 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     {
         thread SkBounds_0 element_0;
         (&element_0)->origin_0 = element_origin_0;
-        (&element_0)->size_1 = element_size_0;
-        thread SkCorners_0 radii_7;
-        (&radii_7)->top_left_0 = max(_S60.top_left_0 - _S64, 0.0);
-        (&radii_7)->top_right_0 = max(_S60.top_right_0 - _S64, 0.0);
-        (&radii_7)->bottom_right_0 = max(_S60.bottom_right_0 - _S64, 0.0);
-        (&radii_7)->bottom_left_0 = max(_S60.bottom_left_0 - _S64, 0.0);
+        (&element_0)->size_1 = _S66;
+        thread SkCorners_0 radii_6;
+        (&radii_6)->top_left_0 = max(_S61.top_left_0 - _S64, 0.0f);
+        (&radii_6)->top_right_0 = max(_S61.top_right_0 - _S64, 0.0f);
+        (&radii_6)->bottom_right_0 = max(_S61.bottom_right_0 - _S64, 0.0f);
+        (&radii_6)->bottom_left_0 = max(_S61.bottom_left_0 - _S64, 0.0f);
 
 #line 976
-        thread SkBounds_0 _S66 = element_0;
+        thread SkBounds_0 _S67 = element_0;
 
 #line 976
-        thread SkCorners_0 _S67 = radii_7;
+        thread SkCorners_0 _S68 = radii_6;
 
 #line 976
-        thread SkCornerShapes_0 _S68 = shapes_4;
+        thread SkCornerShapes_0 _S69 = shapes_4;
 
 #line 976
-        float _S69 = sk_shaped_quad_sdf_1(position_1, &_S66, &_S67, &_S68);
+        float _S70 = sk_shaped_quad_sdf_1(position_1, &_S67, &_S68, &_S69);
 
 #line 976
-        sd_element_0 = _S69;
+        sd_element_0 = _S70;
 
 #line 967
     }
@@ -1621,13 +1596,13 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     bool has_backdrop_0 = (_S59 & 1U) != 0U;
 
     thread EffectInput_0 i_2;
-    (&i_2)->uv_0 = uv_5;
-    float2 _S70 = position_1 - element_origin_0;
+    (&i_2)->uv_0 = uv_4;
+    float2 _S71 = position_1 - element_origin_0;
 
 #line 984
-    (&i_2)->px_0 = _S70;
-    (&i_2)->size_0 = element_size_0;
-    (&i_2)->local_0 = _S70 / element_size_0;
+    (&i_2)->px_0 = _S71;
+    (&i_2)->size_0 = _S66;
+    (&i_2)->local_0 = _S71 / _S66;
     (&i_2)->hasBackdrop_0 = has_backdrop_0;
     (&i_2)->hasContent_0 = (_S59 & 2U) != 0U;
     (&i_2)->hasHistory_0 = (_S59 & 4U) != 0U;
@@ -1636,12 +1611,12 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     (&i_2)->backdropBounded_0 = (_S59 & 32U) != 0U;
 
 #line 992
-    bool _S71;
+    bool _S72;
     if(linear_0)
     {
 
 #line 993
-        _S71 = has_backdrop_0;
+        _S72 = has_backdrop_0;
 
 #line 993
     }
@@ -1649,17 +1624,17 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     {
 
 #line 993
-        _S71 = false;
+        _S72 = false;
 
 #line 993
     }
 
 #line 993
-    if(_S71)
+    if(_S72)
     {
 
 #line 993
-        _S71 = (_S59 & 64U) != 0U;
+        _S72 = (_S59 & 64U) != 0U;
 
 #line 993
     }
@@ -1667,20 +1642,20 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     {
 
 #line 993
-        _S71 = false;
+        _S72 = false;
 
 #line 993
     }
 
 #line 993
-    (&i_2)->backdropLinear_0 = _S71;
+    (&i_2)->backdropLinear_0 = _S72;
 
 
-    if(_S71)
+    if(_S72)
     {
 
 #line 996
-        _S71 = !((_S58->backdrop_blur_radius_0) <= 0.0);
+        _S72 = !((_S58->backdrop_blur_radius_0) <= 0.0f);
 
 #line 996
     }
@@ -1688,61 +1663,61 @@ EffectInput_0 sk_begin_0(uint id_0, float4 frag_position_0, bool linear_0, Kerne
     {
 
 #line 996
-        _S71 = false;
+        _S72 = false;
 
 #line 996
     }
 
 #line 996
-    (&i_2)->backdropLinearBlur_0 = _S71;
+    (&i_2)->backdropLinearBlur_0 = _S72;
     (&i_2)->bleed_0 = _S64;
 
 #line 997
-    thread EffectInput_0 _S72 = i_2;
+    thread EffectInput_0 _S73 = i_2;
 
 #line 997
-    float4 _S73 = EffectInput_backdropAt_0(&_S72, uv_5, kernelContext_7);
-    (&i_2)->backdrop_0 = _S73;
+    float4 _S74 = EffectInput_backdropAt_0(&_S73, uv_4, kernelContext_7);
+    (&i_2)->backdrop_0 = _S74;
 
 #line 998
-    thread EffectInput_0 _S74 = i_2;
+    thread EffectInput_0 _S75 = i_2;
 
 #line 998
-    float4 _S75 = EffectInput_contentAt_0(&_S74, uv_5, kernelContext_7);
-    (&i_2)->content_0 = _S75;
+    float4 _S76 = EffectInput_contentAt_0(&_S75, uv_4, kernelContext_7);
+    (&i_2)->content_0 = _S76;
 
 #line 999
-    thread EffectInput_0 _S76 = i_2;
+    thread EffectInput_0 _S77 = i_2;
 
 #line 999
-    float4 _S77 = EffectInput_historyAtPx_0(&_S76, (&i_2)->px_0, kernelContext_7);
-    (&i_2)->history_0 = _S77;
+    float4 _S78 = EffectInput_historyAtPx_0(&_S77, (&i_2)->px_0, kernelContext_7);
+    (&i_2)->history_0 = _S78;
     (&i_2)->sd_0 = sd_element_0;
-    (&i_2)->coverage_0 = saturate(0.5 - sd_element_0);
+    (&i_2)->coverage_0 = saturate(0.5f - sd_element_0);
     (&i_2)->time_0 = _S58->time_1;
     (&i_2)->scale_0 = _S58->scale_1;
     (&i_2)->opacity_0 = _S58->opacity_1;
 
 #line 1005
-    thread SkBounds_natural_0 _S78 = _S58->content_mask_0;
+    thread SkBounds_natural_0 _S79 = _S58->content_mask_0;
 
 #line 1005
-    thread SkCorners_0 _S79 = _S58->content_mask_radii_0;
+    thread SkCorners_0 _S80 = _S58->content_mask_radii_0;
 
 #line 1005
-    thread SkCornerShapes_0 _S80 = _S58->content_mask_shapes_0;
+    thread SkCornerShapes_0 _S81 = _S58->content_mask_shapes_0;
 
 #line 1005
-    float _S81 = sk_content_mask_coverage_0(position_1, &_S78, &_S79, &_S80);
-    (&i_2)->clip_0 = _S81;
+    float _S82 = sk_content_mask_coverage_0(position_1, &_S79, &_S80, &_S81);
+    (&i_2)->clip_0 = _S82;
     return i_2;
 }
 
 
 #line 480
-float EffectInput_param_0(const EffectInput_0 thread* this_8, uint slot_0, KernelContext_0 thread* kernelContext_8)
+float EffectInput_param_0(const EffectInput_0 thread* this_7, uint slot_0, KernelContext_0 thread* kernelContext_8)
 {
-    return (kernelContext_8->sk_effect_quads_0+this_8->quad_0)->params_0[slot_0];
+    return (kernelContext_8->sk_effect_quads_0+this_7->quad_0)->params_0[slot_0];
 }
 
 
@@ -1761,7 +1736,7 @@ struct pixelInput_0
 
 
 #line 36 "shaders/pass_linear.slang+wrapper"
-[[fragment]] pixelOutput_0 effect_fragment(pixelInput_0 _S82 [[stage_in]], float4 sk_position_0 [[position]], SkEffectQuad_natural_0 device* sk_effect_quads_1 [[buffer(1)]], SLANG_ParameterGroup_GlobalParams_0 constant* GlobalParams_1 [[buffer(0)]], texture2d<float, access::sample> sk_backdrop_input_1 [[texture(0)]], sampler sk_clamp_sampler_1 [[sampler(1)]], texture2d<float, access::sample> sk_content_1 [[texture(7)]], texture2d<float, access::sample> sk_history_1 [[texture(8)]], texture2d<float, access::sample> sk_backdrop_original_1 [[texture(2)]], texture2d<float, access::sample> sk_backdrop_page_1 [[texture(13)]])
+[[fragment]] pixelOutput_0 effect_fragment(pixelInput_0 _S83 [[stage_in]], float4 sk_position_0 [[position]], const SkEffectQuad_natural_0 device* sk_effect_quads_1 [[buffer(1)]], SLANG_ParameterGroup_GlobalParams_0 constant* GlobalParams_1 [[buffer(0)]], texture2d<float, access::sample> sk_backdrop_input_1 [[texture(0)]], sampler sk_clamp_sampler_1 [[sampler(1)]], texture2d<float, access::sample> sk_content_1 [[texture(7)]], texture2d<float, access::sample> sk_history_1 [[texture(8)]], texture2d<float, access::sample> sk_backdrop_original_1 [[texture(2)]], texture2d<float, access::sample> sk_backdrop_page_1 [[texture(13)]])
 {
 
 #line 36
@@ -1792,30 +1767,30 @@ struct pixelInput_0
     (&kernelContext_9)->sk_backdrop_page_0 = sk_backdrop_page_1;
 
 #line 36
-    EffectInput_0 _S83 = sk_begin_0(_S82.sk_id_0, sk_position_0, true, &kernelContext_9);
+    EffectInput_0 _S84 = sk_begin_0(_S83.sk_id_0, sk_position_0, true, &kernelContext_9);
 
 #line 42
     thread PassLinear_0 sk_material_0;
 
 #line 42
-    thread EffectInput_0 _S84 = _S83;
+    thread EffectInput_0 _S85 = _S84;
 
 #line 42
-    float _S85 = EffectInput_param_0(&_S84, 0U, &kernelContext_9);
-    (&sk_material_0)->radius_0 = _S85;
+    float _S86 = EffectInput_param_0(&_S85, 0U, &kernelContext_9);
+    (&sk_material_0)->radius_0 = _S86;
 
 #line 43
-    thread PassLinear_0 _S86 = sk_material_0;
+    thread PassLinear_0 _S87 = sk_material_0;
 
 #line 43
-    thread EffectInput_0 _S87 = _S83;
+    thread EffectInput_0 _S88 = _S84;
 
 #line 43
-    float4 _S88 = sk_finish_0(&_S86, &_S87, &kernelContext_9);
+    float4 _S89 = sk_finish_0(&_S87, &_S88, &kernelContext_9);
 
 #line 43
-    pixelOutput_0 _S89 = { _S88 };
+    pixelOutput_0 _S90 = { _S89 };
 
-    return _S89;
+    return _S90;
 }
 

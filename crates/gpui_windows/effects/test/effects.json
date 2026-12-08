@@ -1,7 +1,7 @@
 {
   "schema": 14,
-  "slang": "2026.12",
-  "compiler": "redslangc 0.2.0",
+  "slang": "2026.23.1+redslang.b27e18aa",
+  "compiler": "redslangc 0.3.0",
   "kind": "user",
   "preludeSha256": "dfc4cbe41db69d06ecfa69b866ebbfbb24a6ed76698ecbce2afc60846b86c1fb",
   "effects": [
@@ -20,9 +20,9 @@
       "source": "shaders/pass_linear.slang",
       "sourceSha256": "489e5c10e22d2ce44d9b7259fef753fa2a9c57eaa48f7cec5f43c4c1ac685818",
       "generatedSha256": {
-        "hlsl": "9e40d26aef8b1aaf4ff6e3ec0d55a678a97538084ef782130f3bd0e1e9e43fde",
-        "wgsl": "99e1c672130df8e726eb3dca459714233f451034565d0b7abb4b9ed6f8ff8f9e",
-        "metal": "7b61de97439f4e6a39a38f5f4ce7268c8e08856de6bac5e5c3ad26b5d76fa9ae"
+        "hlsl": "1bbe20f481946f2994894fc1b9c76a25c5556f0b2b4435ec1c47ba840560a46f",
+        "wgsl": "3c98c9e75f08533ca3c935db3b7e21c6faecebd5c8efadcda6541ecabe14011b",
+        "metal": "babddac0c6b29b3a23e1d1602674f99c99efa92b6325a78b5c108293472e340b"
       },
       "signature": "pass-linear(<length:radius>)",
       "backdropRadiusParam": 0,
