@@ -440,7 +440,7 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
                 .contains(NSWindowStyleMask::NonactivatingPanel)
         {
             let state = get_window_state(&*hovered);
-            apply_cursor_style(&state, style, true);
+            apply_cursor_style(&state, style, true, true);
             return;
         }
         let active_window = if !key_window.is_null() && is_gpui_window(key_window) {
@@ -458,16 +458,25 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
                 None => return,
             },
         };
-        apply_cursor_style(&window_state, style, false);
+        let pointer_over = active_window.is_some_and(|window| window == hovered);
+        apply_cursor_style(&window_state, style, false, pointer_over);
     }
 }
 
-fn apply_cursor_style(state: &Mutex<MacWindowState>, style: CursorStyle, panel_hovered: bool) {
+fn apply_cursor_style(
+    state: &Mutex<MacWindowState>,
+    style: CursorStyle,
+    panel_hovered: bool,
+    pointer_over: bool,
+) {
     let mut state = state.lock();
     let changed = mem::replace(&mut state.cursor_style, style) != style;
     let window = state.native_window;
     let view = state.native_view;
-    let set_now = panel_hovered && !native_views::native_view_sets_cursor(&state);
+    // Cursor rects apply only on the next mouse event: a style that changes under a resting
+    // pointer (`cursor: none` on an idle player) is set now.
+    let set_now = (panel_hovered || (changed && pointer_over))
+        && !native_views::native_view_sets_cursor(&state);
     drop(state);
     // SAFETY: the live GPUI view and its window are accessed on the AppKit thread.
     unsafe {
@@ -475,7 +484,6 @@ fn apply_cursor_style(state: &Mutex<MacWindowState>, style: CursorStyle, panel_h
             let _: () = msg_send![window, invalidateCursorRectsForView: view.as_ptr()];
         }
         if set_now {
-            // Cursor rects are inactive on a non-key panel.
             let _: () = msg_send![native_cursor(style), set];
         }
     }
@@ -2246,7 +2254,11 @@ impl PlatformWindow for MacWindow {
     }
 
     fn set_cursor_style(&self, style: CursorStyle, _: &dyn gpui::Platform) {
-        apply_cursor_style(&self.0, style, self.is_hovered());
+        let pointer_over = {
+            let state = self.0.lock();
+            state.mouse_inside && state.native_window().isKeyWindow()
+        };
+        apply_cursor_style(&self.0, style, self.is_hovered(), pointer_over);
     }
 
     fn set_title(&mut self, title: &str) {
@@ -3701,10 +3713,36 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             | CursorStyle::Move
             | CursorStyle::AllScroll
             | CursorStyle::ZoomIn
-            | CursorStyle::ZoomOut
-            | CursorStyle::Hidden => msg_send![class!(NSCursor), arrowCursor],
+            | CursorStyle::ZoomOut => msg_send![class!(NSCursor), arrowCursor],
+            CursorStyle::Hidden => blank_cursor(),
         }
     }
+}
+
+/// A cursor with an empty image: `cursor: none` hides the pointer only while it is over the view,
+/// which `+[NSCursor hide]` (process-wide, counted) cannot express.
+///
+/// # Safety
+///
+/// Must be called on the AppKit main thread.
+unsafe fn blank_cursor() -> *mut AnyObject {
+    thread_local! {
+        static BLANK: Cell<*mut AnyObject> = const { Cell::new(ptr::null_mut()) };
+    }
+    BLANK.with(|blank| {
+        if blank.get().is_null() {
+            // SAFETY: main-thread AppKit allocations, made once and kept for the process.
+            unsafe {
+                let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+                let image: *mut AnyObject = msg_send![image, initWithSize: NSSize::new(16., 16.)];
+                let cursor: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+                let cursor: *mut AnyObject =
+                    msg_send![cursor, initWithImage: image, hotSpot: NSPoint::new(0., 0.)];
+                blank.set(cursor);
+            }
+        }
+        blank.get()
+    })
 }
 
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
