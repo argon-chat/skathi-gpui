@@ -1308,6 +1308,12 @@ impl MacWindow {
                 }
                 // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
                 // for exhaustiveness.
+                // vue-native: a popup that must never take key, even from a tool that makes the
+                // window under the pointer key before it delivers a click.
+                WindowKind::PopUp if nonactivating_panel => {
+                    style_mask |= NSWindowStyleMask::NonactivatingPanel;
+                    msg_send![NONACTIVATING_PANEL_CLASS, alloc]
+                }
                 WindowKind::PopUp | WindowKind::AnchoredPopup(_) => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]

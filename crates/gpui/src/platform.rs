@@ -3530,7 +3530,8 @@ pub struct WindowOptions {
     pub low_latency_surface: bool,
 
     /// vue-native fork: on macOS, a nonactivating panel that never becomes key or main, at the
-    /// normal window level. Other platforms ignore it.
+    /// normal window level; with `WindowKind::PopUp`, a popup that never becomes key. Other
+    /// platforms ignore it.
     pub nonactivating_panel: bool,
 }
 

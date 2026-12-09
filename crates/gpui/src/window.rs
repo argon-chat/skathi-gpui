@@ -2643,6 +2643,23 @@ impl Window {
                 // but calling it would hit the App borrow panic above, and this
                 // branch is unreachable there in practice: only Windows pumps
                 // platform events (and thus requests frames) mid-draw.
+                //
+                // vue-native fork: AppKit also requests a frame inside an App
+                // update with no draw on the stack: a callback that orders a
+                // panel out hands key to its owner, whose `windowDidBecomeKey`
+                // asks for an immediate frame synchronously. Nothing re-invalidates
+                // the window then, so wake the frame source for the retry.
+                if !draw_in_progress() && cx.app.upgrade().is_some_and(|app| app.is_borrowed()) {
+                    log::debug!("deferring a frame request made while App is borrowed");
+                    deferred_force_render |= request_frame_options.force_render;
+                    if invalidator.is_dirty()
+                        || next_frame_wanted.get()
+                        || scene_animation_interval.get().is_some()
+                    {
+                        invalidator.wake_platform();
+                    }
+                    return;
+                }
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
